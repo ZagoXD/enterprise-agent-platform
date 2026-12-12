@@ -1418,13 +1418,25 @@ enum Step {
     Complete(Value),
     Poll(Value),
     Republish(Value),
-    Rework(&'static str, Value),
+    Rework(ReviewTarget, &'static str, Value),
     Blocked(&'static str),
     Rejected(&'static str, Value),
     NeedsPlatform(Value),
     Failed(&'static str),
     GatewayRejected { blocked: bool, result: Value },
     Transient,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewTarget {
+    Development,
+    Specification,
+}
+
+impl Step {
+    fn rework(reason: &'static str, details: Value) -> Self {
+        Self::Rework(ReviewTarget::Development, reason, details)
+    }
 }
 
 async fn permitted(
@@ -1813,7 +1825,7 @@ async fn execute(pool: &PgPool, claim: &Claimed) -> Step {
                         evidence["actual_micros"] = review["actual_micros"].clone();
                         evidence["review"] = review_note(&review);
                         if review["outcome"] != "success" {
-                            return Step::Rework(
+                            return Step::rework(
                                 "Dev identificou requisitos fora da extensão disponível",
                                 evidence,
                             );
@@ -1826,7 +1838,7 @@ async fn execute(pool: &PgPool, claim: &Claimed) -> Step {
         }
         "qa" => {
             if !valid_artifact(kind, &claim.task["artifact"]) {
-                return Step::Rework(
+                return Step::rework(
                     "QA reprovou o artefato: requisito ou caminho divergente",
                     json!({
                         "tests":[{"name":"comparar caminho, conteúdo e SHA-256","success":false}],
@@ -1846,7 +1858,7 @@ async fn execute(pool: &PgPool, claim: &Claimed) -> Step {
                         evidence["actual_micros"] = review["actual_micros"].clone();
                         evidence["review"] = review_note(&review);
                         if review["outcome"] != "approved" {
-                            return Step::Rework(
+                            return Step::rework(
                                 "QA solicitou revisão dos critérios de aceite",
                                 evidence,
                             );
@@ -1875,7 +1887,7 @@ async fn execute(pool: &PgPool, claim: &Claimed) -> Step {
                         Some("passed") if claim.profile == "ci" => Step::Complete(result),
                         Some("merged") if claim.profile == "merge" => Step::Complete(result),
                         Some("rework") if claim.profile == "ci" && kind == generated::KIND => {
-                            Step::Rework("CI do PR solicitou correções", result)
+                            Step::rework("CI do PR solicitou correções", result)
                         }
                         Some("rebase") if kind == generated::KIND => Step::Republish(result),
                         Some("failed" | "blocked") => Step::GatewayRejected {
@@ -1963,15 +1975,22 @@ async fn execute_generated(pool: &PgPool, claim: &Claimed) -> Step {
                     evidence,
                 );
             }
-            if review["outcome"] == "needs_platform" {
-                return Step::NeedsPlatform(evidence);
+            if matches!(
+                review["outcome"].as_str(),
+                Some("needs_specification" | "needs_platform")
+            ) {
+                return Step::Rework(
+                    ReviewTarget::Specification,
+                    "Dev devolveu a tarefa para revisão da especificação técnica",
+                    evidence,
+                );
             }
             let artifact = match generated::artifact(&claim.task, review["app"].clone()) {
                 Ok(artifact) => artifact,
-                Err(reason) => return Step::Rework(reason, evidence),
+                Err(reason) => return Step::rework(reason, evidence),
             };
             if let Err(reason) = generated::check(&claim.task, &artifact, &branches).await {
-                return Step::Rework(reason, evidence);
+                return Step::rework(reason, evidence);
             }
             evidence["artifact"] = artifact;
             evidence["tests"] = json!([
@@ -1983,7 +2002,7 @@ async fn execute_generated(pool: &PgPool, claim: &Claimed) -> Step {
         "qa" => {
             let artifact = &claim.task["artifact"];
             if let Err(reason) = generated::check(&claim.task, artifact, &branches).await {
-                return Step::Rework(reason, json!({}));
+                return Step::rework(reason, json!({}));
             }
             Step::Complete(json!({
                 "patch_hash":artifact["sha256"],
@@ -2319,9 +2338,20 @@ async fn finish(pool: &PgPool, claim: &Claimed, step: Step) -> Result<(), HubErr
             let interval = env_limit("GITHUB_POLL_INTERVAL_SECONDS", 15, 300);
             close_job(&mut tx, claim, &result, Some(interval), true).await?;
         }
-        Step::Rework(reason, details) => {
+        Step::Rework(target, reason, mut details) => {
             consume_usage(&mut tx, claim, &details).await?;
             close_job(&mut tx, claim, &details, None, false).await?;
+            if target == ReviewTarget::Specification {
+                details["previous_technical_plan"] = task["technical_plan"].clone();
+                sqlx::query("UPDATE tasks SET technical_plan=NULL,artifact=NULL WHERE id=$1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM area_locks WHERE owner_task_id=$1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             transition(
                 &mut tx,
                 id,
@@ -2346,7 +2376,23 @@ async fn finish(pool: &PgPool, claim: &Claimed, step: Step) -> Result<(), HubErr
                     .bind(id).execute(&mut *tx).await?;
             }
             if rework <= i64::from(env_limit("MAX_REVIEW_CYCLES", 2, 5)) {
-                enqueue(&mut tx, id, claim.revision, "dev").await?;
+                let profile = match target {
+                    ReviewTarget::Development => "dev",
+                    ReviewTarget::Specification => {
+                        transition(
+                            &mut tx,
+                            id,
+                            None,
+                            "CHANGES_REQUESTED",
+                            "SPEC_QUEUED",
+                            "Revisão técnica encaminhada à especificação",
+                            json!({}),
+                        )
+                        .await?;
+                        "spec"
+                    }
+                };
+                enqueue(&mut tx, id, claim.revision, profile).await?;
             } else {
                 transition(
                     &mut tx,
@@ -2600,7 +2646,7 @@ mod tests {
         let qa_a = opened(&pool, "qa", "qa-a", first).await;
         assert!(claim(&pool, "qa", "qa-extra").await.unwrap().is_none());
         let invalid = execute(&pool, &qa_a).await;
-        assert!(matches!(invalid, Step::Rework(_, _)));
+        assert!(matches!(invalid, Step::Rework(_, _, _)));
         finish(&pool, &qa_a, invalid).await.unwrap();
         assert_eq!(
             status(&request_task(&pool, &commercial, first).await.unwrap()),
@@ -2706,6 +2752,47 @@ mod tests {
         assert_eq!(
             dev.task["technical_plan"]["implementation"][0],
             "Consultar SF2"
+        );
+        let reason = "O plano não identifica a lista de filiais efetivas";
+        finish(
+            &pool,
+            &dev,
+            Step::Rework(
+                ReviewTarget::Specification,
+                "Revisar a especificação",
+                json!({"review":{"summary":reason}}),
+            ),
+        )
+        .await
+        .unwrap();
+        let queued = request_task(&pool, &actor.0, generated_id).await.unwrap();
+        assert_eq!(status(&queued), "SPEC_QUEUED");
+        assert!(queued["technical_plan"].is_null());
+        assert!(claim(&pool, "dev", "dev-a").await.unwrap().is_none());
+        let spec = opened(&pool, "spec", "spec-a", generated_id).await;
+        assert_eq!(
+            spec.task["feedback"]["details"]["review"]["summary"],
+            reason
+        );
+        assert_eq!(
+            spec.task["feedback"]["details"]["previous_technical_plan"]["implementation"][0],
+            "Consultar SF2"
+        );
+        finish(
+            &pool,
+            &spec,
+            Step::Complete(json!({
+                "summary":"Contar notas das filiais efetivas",
+                "implementation":["Usar filters.branch_ids"],
+                "validation":["Conferir seleção de uma ou mais filiais"]
+            })),
+        )
+        .await
+        .unwrap();
+        let dev = opened(&pool, "dev", "dev-a", generated_id).await;
+        assert_eq!(
+            dev.task["technical_plan"]["implementation"][0],
+            "Usar filters.branch_ids"
         );
         let implementation = generated::artifact(&dev.task,json!({
             "title":"Contagem","default_days":30,"refresh_seconds":30,
@@ -2859,7 +2946,7 @@ mod tests {
         finish(
             &pool,
             &ci,
-            Step::Rework("CI falhou", json!({"check":"verify"})),
+            Step::rework("CI falhou", json!({"check":"verify"})),
         )
         .await
         .unwrap();

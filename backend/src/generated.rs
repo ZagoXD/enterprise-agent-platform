@@ -197,7 +197,12 @@ pub fn output_schema() -> Value {
     object(&[
         (
             "outcome",
-            choices(&["success", "blocked", "needs_platform"]),
+            choices(&[
+                "success",
+                "blocked",
+                "needs_specification",
+                "needs_platform",
+            ]),
         ),
         ("summary", text()),
         ("app", json!({"anyOf":[manifest,{"type":"null"}]})),
@@ -1010,6 +1015,35 @@ fn workbook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn area_program_receives_effective_filters_and_action() {
+        let task = json!({"id":Uuid::new_v4(),"area":"financeiro","spec":{}});
+        let app = json!({
+            "title":"Filtros ativos","default_days":7,"refresh_seconds":0,"widgets":[],
+            "datasets":[{"id":"notes","query":{"table":"invoices",
+                "dimensions":[{"column":"document","alias":"document","grain":"none"}],
+                "measures":[],"filters":[],"order_by":[]}}],
+            "program":{"upload_label":null,"sample_csv":null,"files":[{"name":"filtros.js",
+                "source":"function render({filters,action}, ui) { const text = [filters.branch_ids.join(','), filters.date_from, filters.date_to, action].join('|'); return [ui.withButtons(ui.text('Filtros', text), ui.button('mostrar_filtros', 'Mostrar filtros'))]; }"}]}
+        });
+        let source = verified(&artifact(&task, app).unwrap()).unwrap();
+        let filters = Filters {
+            branch_ids: vec!["01".into(), "03".into()],
+            date_from: NaiveDate::from_ymd_opt(2026, 12, 5).unwrap(),
+            date_to: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
+        };
+        let snapshot = json!({"datasets":{"notes":[]}});
+        let sections = source
+            .app
+            .run_code(&snapshot, &filters, None, Some("mostrar_filtros"))
+            .await
+            .unwrap();
+        assert_eq!(
+            json!(sections)[0]["text"],
+            "01,03|2026-12-05|2026-12-11|mostrar_filtros"
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires a seeded read-only mirror via MCP_TEST_DATABASE_URL"]
