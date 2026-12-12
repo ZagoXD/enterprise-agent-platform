@@ -199,9 +199,20 @@ async fn assistant_admin(
     )
     .fetch_one(&app.db)
     .await?;
+    let history: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+            'bytes',pg_total_relation_size('messages')+pg_total_relation_size('conversations')
+                   +pg_total_relation_size('chat_checkpoints')+pg_total_relation_size('memory_entries')
+                   +pg_total_relation_size('chat_projects')+pg_total_relation_size('chat_preference_signals')
+                   +pg_total_relation_size('chat_compaction_queue')+pg_total_relation_size('forgotten_chat_preferences'),
+            'checkpoints',(SELECT count(*) FROM chat_checkpoints),
+            'queued',(SELECT count(*) FROM chat_compaction_queue))",
+    )
+    .fetch_one(&app.db)
+    .await?;
     Ok(Json(
         json!({"mode":app.llm_mode, "model":if app.llm_mode == "real" { Some(crate::config("OPENAI_CHAT_MODEL","")) } else { None },
-        "approved_documents":approved_documents,"memory_counts":memory_counts,"shared_memories":shared}),
+        "approved_documents":approved_documents,"memory_counts":memory_counts,"shared_memories":shared,"history":history}),
     ))
 }
 
@@ -303,13 +314,6 @@ pub async fn documents(db: &PgPool, area: &str, query: &str) -> Result<Vec<Value
         .bind(area).bind(query.chars().take(160).collect::<String>()).fetch_all(db).await
 }
 
-pub async fn approved(db: &PgPool, user: Uuid, area: &str) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT body FROM memory_entries
-        WHERE status='approved' AND (expires_at IS NULL OR expires_at>now()) AND
-        ((user_id=$1 AND area=$2 AND scope='individual') OR (area=$2 AND scope='setorial') OR scope='corporativo')
-        ORDER BY updated_at DESC LIMIT 8").bind(user).bind(area).fetch_all(db).await
-}
-
 async fn memories(
     State(app): State<App>,
     Extension(session): Extension<Session>,
@@ -375,9 +379,10 @@ pub async fn candidate(
         return Err(bad("Use até 300 caracteres para a preferência."));
     }
     let mut tx = db.begin().await?;
-    let entry: Value = sqlx::query_scalar("INSERT INTO memory_entries AS m(id,user_id,area,body)
-        VALUES ($1,$2,$3,$4) ON CONFLICT (user_id,area,body) DO UPDATE SET body=EXCLUDED.body RETURNING to_jsonb(m)-'user_id'")
-        .bind(Uuid::new_v4()).bind(user).bind(area).bind(body).fetch_one(&mut *tx).await?;
+    let entry: Value = sqlx::query_scalar("INSERT INTO memory_entries AS m(id,user_id,area,body,source_conversation_id)
+        VALUES ($1,$2,$3,$4,$5) ON CONFLICT (user_id,area,body) DO UPDATE SET
+        source_conversation_id=COALESCE(m.source_conversation_id,EXCLUDED.source_conversation_id) RETURNING to_jsonb(m)-'user_id'")
+        .bind(Uuid::new_v4()).bind(user).bind(area).bind(body).bind(conversation).fetch_one(&mut *tx).await?;
     let id: Uuid =
         serde_json::from_value(entry["id"].clone()).map_err(|_| bad("Preferência inválida."))?;
     if entry["status"] == "pending" {
@@ -426,7 +431,8 @@ async fn change_memory(
     let mut tx = app.db.begin().await?;
     let entry: Value = sqlx::query_scalar(
         "UPDATE memory_entries m SET body=COALESCE($3,body),status=COALESCE($4,status),
-        scope=COALESCE($5,scope),updated_at=now() WHERE id=$1 AND user_id=$2 AND (area=$6 OR $7)
+        scope=COALESCE($5,scope),updated_at=now(),expires_at=CASE WHEN $4='approved' THEN NULL ELSE expires_at END
+        WHERE id=$1 AND user_id=$2 AND (area=$6 OR $7)
         RETURNING to_jsonb(m)-'user_id'",
     )
     .bind(id)
@@ -454,17 +460,21 @@ async fn delete_memory(
     Extension(session): Extension<Session>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    let deleted =
-        sqlx::query("DELETE FROM memory_entries WHERE id=$1 AND user_id=$2 AND (area=$3 OR $4)")
+    let mut tx = app.db.begin().await?;
+    let deleted: Option<(String,String)> =
+        sqlx::query_as("DELETE FROM memory_entries WHERE id=$1 AND user_id=$2 AND (area=$3 OR $4) RETURNING area,body")
             .bind(id)
             .bind(session.user.id)
             .bind(&session.user.area)
             .bind(session.user.admin())
-            .execute(&app.db)
+            .fetch_optional(&mut *tx)
             .await?;
-    if deleted.rows_affected() == 0 {
+    let Some((area, body)) = deleted else {
         return Err(missing());
-    }
+    };
+    sqlx::query("INSERT INTO forgotten_chat_preferences(user_id,area,preference_key) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+        .bind(session.user.id).bind(area).bind(crate::memory_context::preference_key(&body)).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

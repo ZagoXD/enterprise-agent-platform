@@ -28,18 +28,21 @@ export const dateTime = (value: string) => new Intl.DateTimeFormat('pt-BR', {
 export const stages = [
   { id: 'draft', title: 'Rascunho', statuses: ['DRAFT', 'BACKLOG'], tone: 'slate' },
   { id: 'triage', title: 'Triagem da TI', statuses: ['BACKLOG'], tone: 'amber' },
+  { id: 'spec', title: 'Especificação', statuses: ['SPEC_QUEUED', 'SPECIFYING'], tone: 'purple' },
   { id: 'ready', title: 'Prontas', statuses: ['READY'], tone: 'blue' },
   { id: 'work', title: 'Em desenvolvimento', statuses: ['PLANNING', 'DEVELOPING'], tone: 'purple' },
-  { id: 'review', title: 'Revisão', statuses: ['QA_QUEUED', 'QA_REVIEW', 'CHANGES_REQUESTED'], tone: 'amber' },
+  { id: 'review', title: 'Revisão', statuses: ['QA_QUEUED', 'QA_REVIEW'], tone: 'amber' },
+  { id: 'fix', title: 'To fix', statuses: ['CHANGES_REQUESTED'], tone: 'amber' },
   { id: 'ci', title: 'CI e integração', statuses: ['PR_OPEN', 'CI_RUNNING', 'MERGE_READY', 'MERGING'], tone: 'blue' },
   { id: 'done', title: 'Concluídas', statuses: ['DONE'], tone: 'green' },
   { id: 'blocked', title: 'Bloqueadas', statuses: ['FAILED', 'BLOCKED', 'CANCELLED'], tone: 'red' },
 ]
 
 export const statusLabel: Record<string, string> = {
-  DRAFT: 'Rascunho', BACKLOG: 'Backlog', READY: 'Pronta', PLANNING: 'Planejamento',
+  DRAFT: 'Rascunho', BACKLOG: 'Backlog', SPEC_QUEUED: 'Na fila de especificação', SPECIFYING: 'Em especificação',
+  READY: 'Pronta', PLANNING: 'Planejamento',
   DEVELOPING: 'Em desenvolvimento', QA_QUEUED: 'Na fila de QA', QA_REVIEW: 'Em revisão QA',
-  CHANGES_REQUESTED: 'Ajustes solicitados', PR_OPEN: 'PR aberto', CI_RUNNING: 'CI em execução',
+  CHANGES_REQUESTED: 'To fix', PR_OPEN: 'PR aberto', CI_RUNNING: 'CI em execução',
   MERGE_READY: 'Pronta para integrar', MERGING: 'Integrando', DONE: 'Concluída',
   FAILED: 'Falhou', BLOCKED: 'Bloqueada', CANCELLED: 'Cancelada',
 }

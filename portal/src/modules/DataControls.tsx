@@ -3,22 +3,30 @@ import { type FormEvent } from 'react'
 import { number } from '../model'
 import type { Branch, Filters, Paging } from './erp'
 
-export function FilterBar({ initial, branches, apply, actions, showDates = true }: {
-  initial: Filters; branches: Branch[]; apply: (filters: Filters) => void; actions?: React.ReactNode; showDates?: boolean
+export function FilterBar({ initial, branches, apply, actions, showDates = true, compareBranches = false }: {
+  initial: Filters; branches: Branch[]; apply: (filters: Filters) => void; actions?: React.ReactNode; showDates?: boolean; compareBranches?: boolean
 }) {
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
     apply({
-      branch_id: String(form.get('branch_id')),
+      branch_id: String(form.get('branch_id') ?? ''),
+      branch_ids: compareBranches ? form.getAll('branch_ids').map(String) : undefined,
       date_from: showDates ? String(form.get('date_from')) : initial.date_from,
       date_to: showDates ? String(form.get('date_to')) : initial.date_to,
     })
   }
   return <form className="panel filterbar" onSubmit={submit}>
-    <label>Filial<select name="branch_id" defaultValue={initial.branch_id} required>
+    {compareBranches ? <details className="branch-filter">
+      <summary>Filiais · {initial.branch_ids?.length || branches.length} selecionadas</summary>
+      {branches.map((branch) => <label key={branch.id}>
+        <input type="checkbox" name="branch_ids" value={branch.id}
+          defaultChecked={initial.branch_ids?.includes(branch.id) ?? true} />{branch.name}
+      </label>)}
+      <small>Sem marcação, consulta todas as filiais.</small>
+    </details> : <label>Filial<select name="branch_id" defaultValue={initial.branch_id} required>
       {branches.map((branch) => <option value={branch.id} key={branch.id}>{branch.name}</option>)}
-    </select></label>
+    </select></label>}
     {showDates && <>
       <label>De<input name="date_from" type="date" defaultValue={initial.date_from} required /></label>
       <label>Até<input name="date_to" type="date" defaultValue={initial.date_to} required /></label>

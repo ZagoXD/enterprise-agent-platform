@@ -66,8 +66,12 @@ export function errorMessage(error: unknown) {
   return 'Verifique a conexão e tente novamente.'
 }
 
-export async function download(api: Client, path: string, suggestedName: string) {
-  const result = await api.request(path, { headers: { Accept: 'application/octet-stream' } })
+export async function download(api: Client, path: string, suggestedName: string, payload?: unknown) {
+  const headers = new Headers({ Accept: 'application/octet-stream' })
+  if (payload !== undefined) headers.set('Content-Type', 'application/json')
+  const result = await api.request(path, payload === undefined ? { headers } : {
+    headers, method: 'POST', body: JSON.stringify(payload),
+  })
   const url = URL.createObjectURL(await result.blob())
   const link = document.createElement('a')
   link.href = url

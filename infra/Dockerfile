@@ -4,6 +4,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY backend/ backend/
 COPY mcp/ mcp/
 COPY skills/ skills/
+COPY docs/arquitetura.md docs/arquitetura.md
+COPY portal/extensions/README.md portal/extensions/README.md
+COPY portal/src/modules/GeneratedApps.tsx portal/src/modules/GeneratedApps.tsx
 RUN --mount=type=cache,id=enterprise-crates,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=enterprise-target,target=/src/target,sharing=locked \
     cargo build --locked --workspace && mkdir /out && \

@@ -7,7 +7,7 @@ import { Badge, DataTable, Empty, ErrorBox, Loading, PageHead, SectionHead, Succ
 import { canDevelop, isAdmin, useWorkspace } from './workspace'
 
 type Document = { id: string; title: string; area: string; body: string; version: number; tags: string[]; status: string }
-type Entry = { id: string; body: string; area: string; scope: string; status: string }
+type Entry = { id: string; body: string; area: string; scope: string; status: string; source_conversation_id?: string | null }
 type FileEntry = { id: string; name: string; size: number }
 
 function Markdown({ content }: { content: string }) {
@@ -148,7 +148,7 @@ export function Audit() {
   </>
 }
 
-export function Memory() {
+export function Memory({ selectedId }: { selectedId?: string }) {
   const { api, area } = useWorkspace()
   const [error, setError] = useState<unknown>()
   const [notice, setNotice] = useState('')
@@ -157,6 +157,8 @@ export function Memory() {
   const [deleting, setDeleting] = useState('')
   const load = useCallback(() => api.json<{ entries: Entry[] }>('/memory'), [api])
   const memory = useQuery(load)
+  const loadPreferences = useCallback(() => api.json<{ enabled: boolean }>('/memory/preferences'), [api])
+  const preferences = useQuery(loadPreferences)
 
   async function action(work: () => Promise<unknown>, message: string) {
     setBusy(true)
@@ -190,6 +192,19 @@ export function Memory() {
   return <>
     <PageHead title="Memória do assistente" description="Consulte, confirme e remova preferências associadas à sua conta." />
     <section className="panel content-panel">
+      <SectionHead title="Memória entre chats" description="Use preferências confirmadas e conversas relacionadas no mesmo projeto." />
+      {preferences.error !== undefined && <ErrorBox error={preferences.error} retry={preferences.reload} />}
+      {preferences.data && <label className="inline-actions memory-switch">
+        <input type="checkbox" checked={preferences.data.enabled} disabled={busy} onChange={(event) => {
+          const enabled = event.target.checked
+          void action(async () => {
+            await api.json('/memory/preferences','PATCH',{ enabled })
+            preferences.reload()
+          }, enabled ? 'Memória entre chats ligada.' : 'Memória entre chats desligada.')
+        }} /> Usar memória entre chats
+      </label>}
+    </section>
+    <section className="panel content-panel">
       <SectionHead title={editing ? 'Editar preferência' : 'Sugerir preferência'} description={editing ? undefined : 'Exemplo de preferência: prefiro gráficos diários.'} />
       <form className="inline-form" key={editing?.id ?? 'new'} onSubmit={save}>
         <input name="body" className="grow" aria-label="Preferência" placeholder="Digite uma preferência de trabalho…" required maxLength={300} defaultValue={editing?.body} />
@@ -204,8 +219,9 @@ export function Memory() {
     {memory.data && <section className="panel content-panel">
       <SectionHead title="Preferências registradas" />
       {memory.data.entries.length === 0 && <Empty title="Sem memórias registradas" icon={Brain} />}
-      {memory.data.entries.map((entry) => <article className="entry" key={entry.id}>
+      {memory.data.entries.slice().sort((left, right) => Number(right.id === selectedId) - Number(left.id === selectedId)).map((entry) => <article className={entry.id === selectedId ? 'entry selected-memory' : 'entry'} key={entry.id}>
         <div><p>{entry.body}</p><span>{areaNames[entry.area] || 'Pessoal'} · {entry.scope === 'individual' ? 'Individual' : entry.scope}</span></div>
+        {entry.source_conversation_id && <a href={'#/chat/' + entry.area + '/' + entry.source_conversation_id}>Abrir chat de origem</a>}
         <Badge tone={entry.status === 'approved' ? 'green' : 'amber'}>{entry.status === 'approved' ? 'Confirmada' : 'A confirmar'}</Badge>
         <div className="inline-actions">
           {entry.status !== 'approved' && <button className="button compact" disabled={busy} onClick={() => void action(
@@ -215,7 +231,7 @@ export function Memory() {
           {entry.id === deleting ? <><button className="button danger compact" disabled={busy} onClick={() => void action(
             () => api.json('/memory/' + entry.id, 'DELETE'), 'Memória removida.',
           )}>Confirmar exclusão</button><button className="button compact" onClick={() => setDeleting('')}>Cancelar</button></> :
-            <button aria-label="Excluir memória" className="icon-button" disabled={busy} onClick={() => setDeleting(entry.id)}><Trash2 size={16} /></button>}
+            <button className="button compact" disabled={busy} onClick={() => setDeleting(entry.id)}><Trash2 size={16} />Esquecer</button>}
         </div>
       </article>)}
     </section>}

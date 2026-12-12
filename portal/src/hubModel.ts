@@ -7,7 +7,7 @@ export type WorkerActivity = {
 }
 
 export const workerProfiles: Record<string, string> = {
-  dev: 'Dev', qa: 'QA', ci: 'Gateway GitHub', merge: 'Integração',
+  spec: 'Especificação', dev: 'Dev', qa: 'QA', ci: 'Gateway GitHub', merge: 'Integração',
 }
 
 export function workerLabel(profile: string, id: string) {
@@ -44,6 +44,10 @@ export type Task = {
   triage_submitted_at?: string | null
   mode: string
   activity?: WorkerActivity | null
+  dispatch_held?: boolean
+  dispatch_worker?: string | null
+  dispatch_requested_at?: string | null
+  technical_plan?: { summary: string; implementation: string[]; validation: string[]; paths: string[] }
 }
 
 export type TaskEvent = {
