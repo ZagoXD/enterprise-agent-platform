@@ -2241,13 +2241,20 @@ async fn finish(pool: &PgPool, claim: &Claimed, step: Step) -> Result<(), HubErr
                 details,
             )
             .await?;
-            let rework: i32 = sqlx::query_scalar("UPDATE tasks SET review_cycle=review_cycle+1,qa_hash=NULL WHERE id=$1 RETURNING review_cycle")
-                .bind(id).fetch_one(&mut *tx).await?;
+            sqlx::query("UPDATE tasks SET review_cycle=review_cycle+1,qa_hash=NULL WHERE id=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            let rework: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM task_events WHERE task_id=$1 AND revision=$2 AND status='CHANGES_REQUESTED'
+                 AND actor_id IS NULL AND id>COALESCE((SELECT max(id) FROM task_events WHERE task_id=$1 AND revision=$2
+                    AND actor_id IS NOT NULL AND reason IN ('Correção solicitada','Reprocessamento autorizado')),0)"
+            ).bind(id).bind(claim.revision).fetch_one(&mut *tx).await?;
             if claim.profile == "ci" && task["kind"] == generated::KIND {
-                sqlx::query("UPDATE tasks SET artifact=NULL,base_sha=NULL,head_sha=NULL,pr_number=NULL,pr_url=NULL WHERE id=$1")
+                sqlx::query("UPDATE tasks SET base_sha=NULL,head_sha=NULL,pr_number=NULL,pr_url=NULL WHERE id=$1")
                     .bind(id).execute(&mut *tx).await?;
             }
-            if rework <= env_limit("MAX_REVIEW_CYCLES", 2, 5) {
+            if rework <= i64::from(env_limit("MAX_REVIEW_CYCLES", 2, 5)) {
                 enqueue(&mut tx, id, claim.revision, "dev").await?;
             } else {
                 transition(
@@ -2257,7 +2264,7 @@ async fn finish(pool: &PgPool, claim: &Claimed, step: Step) -> Result<(), HubErr
                     "CHANGES_REQUESTED",
                     "BLOCKED",
                     "Limite de revisões atingido",
-                    json!({"review_cycle":rework}),
+                    json!({"automatic_reworks":rework}),
                 )
                 .await?;
             }

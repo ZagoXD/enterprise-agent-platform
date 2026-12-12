@@ -376,8 +376,8 @@ fn editable_tabs(area: &str) -> &'static [&'static str] {
     }
 }
 
-pub fn previous_application(task: &Value) -> Value {
-    verified(&task["published_artifact"]).map_or(Value::Null, |source| json!(source.app))
+pub fn previous_application(artifact: &Value) -> Value {
+    verified(artifact).map_or(Value::Null, |source| json!(source.app))
 }
 
 pub fn authoring_tabs(area: &str) -> &'static [&'static str] {
