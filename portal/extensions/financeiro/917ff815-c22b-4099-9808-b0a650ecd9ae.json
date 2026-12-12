@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "area": "financeiro",
+  "task_id": "917ff815-c22b-4099-9808-b0a650ecd9ae",
+  "app": {
+    "title": "Conferência de notas",
+    "default_days": 7,
+    "refresh_seconds": 0,
+    "widgets": [],
+    "datasets": [
+      {
+        "id": "notas_emitidas",
+        "query": {
+          "table": "invoices",
+          "dimensions": [
+            {
+              "column": "branch_id",
+              "alias": "branch_id",
+              "grain": "none"
+            },
+            {
+              "column": "document",
+              "alias": "document",
+              "grain": "none"
+            },
+            {
+              "column": "series",
+              "alias": "series",
+              "grain": "none"
+            },
+            {
+              "column": "issued_on",
+              "alias": "issued_on",
+              "grain": "none"
+            },
+            {
+              "column": "total_cents",
+              "alias": "total_cents",
+              "grain": "none"
+            }
+          ],
+          "measures": [],
+          "filters": [
+            {
+              "column": "status",
+              "operator": "eq",
+              "value": "issued"
+            }
+          ],
+          "order_by": [
+            {
+              "alias": "branch_id",
+              "direction": "asc"
+            },
+            {
+              "alias": "document",
+              "direction": "asc"
+            },
+            {
+              "alias": "series",
+              "direction": "asc"
+            },
+            {
+              "alias": "issued_on",
+              "direction": "asc"
+            }
+          ]
+        }
+      },
+      {
+        "id": "contagem_emitidas",
+        "query": {
+          "table": "invoices",
+          "dimensions": [],
+          "measures": [
+            {
+              "operation": "count",
+              "column": null,
+              "alias": "quantidade"
+            }
+          ],
+          "filters": [
+            {
+              "column": "status",
+              "operator": "eq",
+              "value": "issued"
+            }
+          ],
+          "order_by": []
+        }
+      }
+    ],
+    "program": {
+      "files": [
+        {
+          "name": "conferencia.js",
+          "source": "function inteiroDecimal(valor) {\n  let texto;\n  if (typeof valor === 'string') texto = valor.trim();\n  else if (typeof valor === 'bigint' || (typeof valor === 'number' && Number.isSafeInteger(valor))) texto = String(valor);\n  else return null;\n  if (!/^[+-]?[0-9]+$/.test(texto)) return null;\n  const digitos = texto.replace(/^[+-]/, '').replace(/^0+/, '') || '0';\n  return texto.startsWith('-') && digitos !== '0' ? '-' + digitos : digitos;\n}\n\nfunction emReais(centavos) {\n  const negativo = centavos.startsWith('-');\n  const digitos = (negativo ? centavos.slice(1) : centavos).padStart(3, '0');\n  const reais = digitos.slice(0, -2).replace(/\\B(?=(\\d{3})+(?!\\d))/g, '.');\n  return (negativo ? '-R$ ' : 'R$ ') + reais + ',' + digitos.slice(-2);\n}\n\nfunction chaveNota(filial, nota, serie) {\n  return JSON.stringify([filial, nota, serie]);\n}\n\nfunction render({ datasets, upload, filters, action }, ui) {\n  const campos = ['filial', 'nota', 'serie', 'valor_centavos'];\n  const cabecalho = campos.join(', ');\n  if (upload == null) {\n    return [ui.text('Envie o CSV', 'Use as colunas ' + cabecalho + '. Informe o valor como inteiro em centavos (por exemplo, 12345 para R$ 123,45). O CSV fica apenas em memória. O filtro de filial vale para o arquivo e para o espelho; como o CSV não contém data, o período limita apenas a busca no espelho.')];\n  }\n  if (!Array.isArray(upload) || upload.length === 0) {\n    return [ui.text('CSV sem registros', 'Envie um CSV com o cabeçalho ' + cabecalho + ' e pelo menos uma linha de dados.')];\n  }\n  const filiais = filters && filters.branch_ids;\n  if (!Array.isArray(filiais)) {\n    return [ui.text('Filtros indisponíveis', 'Não foi possível confirmar as filiais do recorte. Atualize a tela e tente novamente.')];\n  }\n\n  const arquivo = [];\n  for (let i = 0; i < upload.length; i++) {\n    const linha = upload[i];\n    const registro = 'Registro ' + (i + 1) + ' do CSV: ';\n    const faltam = campos.filter(campo => !linha || !Object.prototype.hasOwnProperty.call(linha, campo));\n    if (faltam.length) {\n      return [ui.text('CSV inválido', registro + 'colunas obrigatórias ausentes: ' + faltam.join(', ') + '. Cabeçalho esperado: ' + cabecalho + '.')];\n    }\n    const ids = [linha.filial, linha.nota, linha.serie].map(valor => typeof valor === 'string' ? valor.trim() : '');\n    if (ids.some(id => id === '')) {\n      return [ui.text('CSV inválido', registro + 'preencha filial, nota e serie.')];\n    }\n    const valor = typeof linha.valor_centavos === 'string' ? inteiroDecimal(linha.valor_centavos) : null;\n    if (valor === null) {\n      return [ui.text('CSV inválido', registro + 'valor_centavos deve ser um inteiro em centavos, sem separador decimal ou de milhar.')];\n    }\n    const [filial, nota, serie] = ids;\n    if (filiais.includes(filial)) arquivo.push({ filial, nota, serie, valor, chave: chaveNota(filial, nota, serie) });\n  }\n\n  const notas = datasets && datasets.notas_emitidas;\n  const contagem = datasets && datasets.contagem_emitidas;\n  const total = Array.isArray(contagem) && contagem.length === 1 && contagem[0] ? inteiroDecimal(contagem[0].quantidade) : null;\n  if (!Array.isArray(notas) || total === null || total.startsWith('-')) {\n    return [ui.text('Espelho indisponível', 'Não foi possível confirmar que a consulta ao espelho está completa. Atualize a tela e tente novamente.')];\n  }\n  if (Number(total) > 500 || total !== String(notas.length)) {\n    return [ui.text('Consulta incompleta', 'A consulta retornou ' + notas.length + ' de ' + total + ' notas emitidas (limite de 500 por consulta). Nenhuma linha foi classificada. Reduza o período ou selecione menos filiais e tente novamente.')];\n  }\n\n  const chavesCSV = new Set(arquivo.map(linha => linha.chave));\n  const espelho = new Map();\n  for (const nota of notas) {\n    const ids = nota && [nota.branch_id, nota.document, nota.series];\n    if (!ids || ids.some(id => typeof id !== 'string')) {\n      return [ui.text('Dados inválidos no espelho', 'Uma nota emitida não trouxe filial, documento e série em formato de texto. Não foi possível concluir a conferência.')];\n    }\n    const chave = chaveNota(...ids.map(id => id.trim()));\n    if (!chavesCSV.has(chave)) continue;\n    const valor = inteiroDecimal(nota.total_cents);\n    if (valor === null) {\n      return [ui.text('Valor indisponível no espelho', 'Uma nota correspondente não trouxe um valor inteiro em centavos que possa ser comparado sem perda de precisão.')];\n    }\n    if (espelho.has(chave) && espelho.get(chave) !== valor) {\n      return [ui.text('Chave ambígua no espelho', 'Há notas emitidas com a mesma filial, documento e série, mas com valores diferentes. Não é possível determinar qual valor comparar.')];\n    }\n    espelho.set(chave, valor);\n  }\n\n  const somenteDivergencias = action === 'mostrar_divergencias';\n  const linhas = [];\n  for (const linha of arquivo) {\n    const valorEspelho = espelho.get(linha.chave);\n    const estado = valorEspelho === undefined ? 'Não localizada' : valorEspelho === linha.valor ? 'Conferido' : 'Divergente';\n    if (somenteDivergencias && estado === 'Conferido') continue;\n    linhas.push([linha.filial, linha.nota, linha.serie, emReais(linha.valor), valorEspelho === undefined ? '—' : emReais(valorEspelho), estado]);\n  }\n  const tabela = ui.withButtons(\n    ui.table('Resultado da conferência', ['Filial', 'Nota', 'Série', 'Valor do arquivo', 'Valor do espelho', 'Estado'], linhas),\n    ui.button('mostrar_divergencias', 'Mostrar divergências'),\n    ui.button('mostrar_todos', 'Mostrar todos')\n  );\n  if (arquivo.length === 0) return [ui.text('Sem registros no recorte', 'O CSV não tem registros para as filiais selecionadas.'), tabela];\n  if (linhas.length === 0 && somenteDivergencias) return [ui.text('Sem divergências', 'Todas as notas do CSV no recorte foram conferidas.'), tabela];\n  return [tabela];\n}"
+        }
+      ],
+      "upload_label": "Enviar CSV de notas",
+      "sample_csv": "filial,nota,serie,valor_centavos\n01,00123,01,12345\n01,00124,01,20000\n01,00125,01,5000\n"
+    }
+  },
+  "sql": [
+    "SELECT to_jsonb(result) FROM (SELECT \"branch_id\" AS \"branch_id\", \"document\" AS \"document\", \"series\" AS \"series\", \"issued_on\" AS \"issued_on\", \"total_cents\" AS \"total_cents\" FROM data_app.\"invoices\" WHERE \"branch_id\" = ANY($1) AND \"issued_on\" BETWEEN $2 AND $3 AND \"status\"::text = $4 ORDER BY \"branch_id\" ASC, \"document\" ASC, \"series\" ASC, \"issued_on\" ASC, \"total_cents\" LIMIT 500) AS result",
+    "SELECT to_jsonb(result) FROM (SELECT count(*) AS \"quantidade\" FROM data_app.\"invoices\" WHERE \"branch_id\" = ANY($1) AND \"issued_on\" BETWEEN $2 AND $3 AND \"status\"::text = $4 LIMIT 500) AS result"
+  ]
+}
