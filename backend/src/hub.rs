@@ -1765,7 +1765,12 @@ async fn execute(pool: &PgPool, claim: &Claimed) -> Step {
         let Ok(schema) = mirror::schema(&mirror, area).await else {
             return Step::Transient;
         };
-        match crate::llm::specify_app(&claim.task, schema).await {
+        let Ok(existing) = generated::area_extensions(pool, area, claim.id).await else {
+            return Step::Transient;
+        };
+        let mut task = claim.task.clone();
+        task["area_extensions"] = json!(existing);
+        match crate::llm::specify_app(&task, schema).await {
             Ok(plan) if plan["outcome"] == "ready" => return Step::Complete(plan),
             Ok(plan) if plan["outcome"] == "needs_platform" => {
                 return Step::NeedsPlatform(
@@ -1943,7 +1948,12 @@ async fn execute_generated(pool: &PgPool, claim: &Claimed) -> Step {
                 }
                 Err(_) => return Step::Transient,
             };
-            let Ok(review) = crate::llm::generate_app(claim.task.clone(), schema).await else {
+            let Ok(existing) = generated::area_extensions(pool, area, claim.id).await else {
+                return Step::Transient;
+            };
+            let mut task = claim.task.clone();
+            task["area_extensions"] = json!(existing);
+            let Ok(review) = crate::llm::generate_app(task, schema).await else {
                 return Step::Transient;
             };
             let mut evidence = json!({"usage":review["usage"],"actual_micros":review["actual_micros"],"review":review_note(&review)});
@@ -1966,7 +1976,7 @@ async fn execute_generated(pool: &PgPool, claim: &Claimed) -> Step {
             evidence["artifact"] = artifact;
             evidence["tests"] = json!([
                 {"name":"Compilar consultas com o escopo autorizado","success":true},
-                {"name":"Executar os SELECTs no espelho e conferir os dados de cada widget","success":true}
+                {"name":"Executar os SELECTs no espelho e validar a tela e o código da extensão","success":true}
             ]);
             Step::Complete(evidence)
         }

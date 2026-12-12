@@ -31,3 +31,4 @@ rust_xlsxwriter = "0.93"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 csv = "1"
 laravel-rust = { version = "=0.3.0", default-features = false, features = ["redis"] }
+rquickjs = { version = "0.14.0", default-features = false, features = ["std"] }

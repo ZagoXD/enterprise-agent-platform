@@ -1,5 +1,6 @@
 mod auth;
 mod chat;
+mod extension_code;
 mod files;
 mod generated;
 mod github;

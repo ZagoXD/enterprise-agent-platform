@@ -7,6 +7,7 @@ import { ArrowLink, Badge, DataTable, Empty, ErrorBox, Loading, PageHead, Sectio
 import { useWorkspace } from '../workspace'
 import { FilterBar, Freshness } from './DataControls'
 import { useFilters } from './erp'
+import { ExtensionView, type ExtensionSection } from './ExtensionView'
 
 type Cell = string | number | null
 type Row = Record<string, Cell>
@@ -28,9 +29,10 @@ type GeneratedAppDefinition = {
   refresh_seconds: number
   widgets: Widget[]
   features: Array<'print_pdf' | 'invoice_pdf' | 'xlsx' | 'theme'>
+  upload_label?: string | null
 }
 
-type Snapshot = { datasets: Record<string, Row[]>; as_of: string }
+type Snapshot = { datasets: Record<string, Row[]>; as_of: string; sections?: ExtensionSection[] }
 type PublishedApp = { id: string; title: string; replaces_tab?: string | null }
 
 const colors = ['#2f61b8', '#e8a04e', '#1f8b74', '#7454bc', '#d06280', '#61728a', '#9b5d43', '#668d35']
@@ -135,11 +137,15 @@ function AppData({ path, definition }: { path: string; definition: GeneratedAppD
   const { api, session } = useWorkspace()
   const allBranches = session.branches.length > 1
   const { filters, apply } = useFilters((definition.default_days ?? 30) - 1, true, allBranches)
+  const [upload, setUpload] = useState<{ name: string; csv: string }>()
+  const [uploadError, setUploadError] = useState('')
+  const [action, setAction] = useState<string>()
   const branches = session.branches.map((id) => ({ id, name: 'Filial ' + id }))
   const payload = { ...filters, branch_id: filters.branch_id || null, branch_ids: filters.branch_ids?.length ? filters.branch_ids : undefined }
   const load = useCallback(() => api.json<Snapshot>(path, 'POST', {
     ...filters, branch_id: filters.branch_id || null, branch_ids: filters.branch_ids?.length ? filters.branch_ids : undefined,
-  }), [api, path, filters])
+    upload_csv: upload?.csv, action,
+  }), [api, path, filters, upload, action])
   const result = useQuery(load, definition.refresh_seconds * 1_000)
   const snapshot = result.data
   const [dark, setDark] = useState(false)
@@ -185,8 +191,23 @@ function AppData({ path, definition }: { path: string; definition: GeneratedAppD
     try { window.print() } finally { document.body.classList.remove('printing-generated') }
   }
 
+  async function selectUpload(file: File | undefined) {
+    if (!file) return
+    setUploadError('')
+    if (!file.name.toLowerCase().endsWith('.csv') || !file.size || file.size > 128 * 1024) {
+      setUploadError('Selecione um CSV de até 128 KiB.')
+      return
+    }
+    try {
+      setUpload({ name: file.name, csv: await file.text() })
+      setAction(undefined)
+    } catch {
+      setUploadError('O arquivo não pôde ser lido.')
+    }
+  }
+
   return <div className={'generated-area' + (dark ? ' generated-dark' : '')}>
-    <FilterBar initial={filters} branches={branches} apply={apply} compareBranches={allBranches} showDates={definition.default_days !== null}
+    <FilterBar initial={filters} branches={branches} apply={(next) => { setAction(undefined); apply(next) }} compareBranches={allBranches} showDates={definition.default_days !== null}
       actions={<>
         {definition.refresh_seconds > 0
           ? <Badge tone="green"><Clock size={14} /> Atualiza a cada {definition.refresh_seconds}s</Badge>
@@ -196,6 +217,21 @@ function AppData({ path, definition }: { path: string; definition: GeneratedAppD
         {features.includes('print_pdf') && <button type="button" className="button" disabled={!snapshot} onClick={printPdf}>Imprimir / salvar PDF</button>}
       </>} />
     {exportError !== undefined && <ErrorBox error={exportError} />}
+    {definition.upload_label && <section className="panel content-panel">
+      <div className="inline-actions">
+        <label>{definition.upload_label}<input type="file" accept=".csv,text/csv" onChange={(event) => {
+          const file = event.currentTarget.files?.[0]
+          event.currentTarget.value = ''
+          void selectUpload(file)
+        }} /></label>
+        {upload && <><span>{upload.name}</span><button type="button" className="button" onClick={() => {
+          setUpload(undefined)
+          setAction(undefined)
+          setUploadError('')
+        }}>Remover arquivo</button></>}
+      </div>
+      {uploadError && <p className="notice error" role="alert">{uploadError}</p>}
+    </section>}
     {result.pending && <Loading label="Consultando o espelho de dados…" />}
     {result.error !== undefined && <ErrorBox error={result.error} retry={result.reload} />}
     {snapshot && <>
@@ -205,6 +241,7 @@ function AppData({ path, definition }: { path: string; definition: GeneratedAppD
         <h2 className="generated-print-heading">{definition.title} · {filters.date_from} a {filters.date_to}</h2>
         <div className="generated-widgets">{definition.widgets.map((widget, index) =>
           (!widget.branch_comparison || selectedCount > 1) && <WidgetView key={index} widget={widget} rows={snapshot.datasets[widget.dataset] ?? []} invoiceAction={invoiceAction} />)}</div>
+        {snapshot.sections && <ExtensionView sections={snapshot.sections} onAction={setAction} />}
       </div>
       <Freshness source="Espelho Protheus · PostgreSQL" asOf={snapshot.as_of} />
     </>}
@@ -223,6 +260,6 @@ export function GeneratedApp({ id, withinArea = false }: { id: string; withinAre
   return <>
     {withinArea ? <SectionHead title={data.title} /> : <PageHead title={data.title} eyebrow={areaNames[data.area] ?? data.area}
       actions={<ArrowLink href={'#/area/' + data.area + '/app-' + id}>Abrir na área</ArrowLink>} />}
-    <AppData path={path} definition={data} />
+    <AppData key={id} path={path} definition={data} />
   </>
 }

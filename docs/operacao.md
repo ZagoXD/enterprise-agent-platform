@@ -59,4 +59,8 @@ O Dev gera um manifesto de extensão com datasets, filtros, gráficos e ações 
 
 O recurso `invoice_pdf` exibe o botão de download por nota emitida em uma tabela de notas. No sandbox, a rota confere a sessão, a área, a filial e o identificador da nota e entrega um PDF de demonstração gerado do espelho somente leitura. Para uso com clientes, ligue a rota à fonte oficial de DANFE existente na Okubo e mantenha as verificações de identidade e acesso. A aplicação não envia e-mail.
 
+Extensões com regras próprias podem incluir arquivos JavaScript no manifesto. A especificação e o Dev recebem o inventário da área e o contrato dos componentes compartilhados. O portal resolve as filiais e executa os SELECTs antes de passar os dados ao código. O executor roda no servidor com limites de tempo e memória, sem acesso ao banco, a disco ou a rede a partir do JavaScript da extensão. O portal renderiza a resposta por meio dos componentes compartilhados.
+
+No upload CSV, os dados passam temporariamente pelo navegador e pelo servidor para calcular a resposta. O portal guarda no repositório apenas o CSV sintético incluído pelo Dev para validar o programa no QA e no CI.
+
 Para aceitar o fluxo em outro ambiente, teste com um keyuser e uma conta de TI. Aprove um rascunho no chat, confirme o plano técnico e o andamento do card, acompanhe o PR até a integração e compare os dados publicados com uma consulta independente no espelho. Teste também a retomada de decisões em outro chat do projeto, a confirmação de memória e o modo temporário.
