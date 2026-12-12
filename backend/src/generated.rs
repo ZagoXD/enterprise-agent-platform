@@ -33,6 +33,8 @@ pub struct Application {
     features: Vec<Feature>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaces_tab: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    program: Option<crate::extension_code::Program>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -81,6 +83,8 @@ pub struct BuildChecks {
     branch_comparison: bool,
     #[serde(default)]
     individual_invoice_pdf: bool,
+    #[serde(default)]
+    custom_code: bool,
 }
 
 impl BuildChecks {
@@ -176,6 +180,14 @@ pub fn output_schema() -> Value {
             list(choices(&["print_pdf", "invoice_pdf", "xlsx", "theme"])),
         ),
         ("replaces_tab", json!({"type":["string","null"]})),
+        (
+            "program",
+            json!({"anyOf":[object(&[
+            ("files", list(object(&[("name", text()), ("source",text())]))),
+            ("upload_label", json!({"type":["string","null"]})),
+            ("sample_csv", json!({"type":["string","null"]})),
+        ]), {"type":"null"}]}),
+        ),
         ("widgets", list(widget)),
         (
             "datasets",
@@ -229,6 +241,9 @@ impl Application {
         let Some(checks) = checks else {
             return Ok(());
         };
+        if checks.custom_code && self.program.is_none() {
+            return Err("A proposta exige código próprio para implementar o fluxo da área");
+        }
         if checks.individual_invoice_pdf && !self.features.contains(&Feature::InvoicePdf) {
             return Err("A proposta exige um PDF individual para as notas emitidas");
         }
@@ -242,6 +257,9 @@ impl Application {
             return Err("O período ou a atualização diverge da proposta aprovada");
         }
         for kind in &checks.required_widgets {
+            if *kind == WidgetKind::Table && self.program.is_some() {
+                continue;
+            }
             let expected = checks
                 .required_widgets
                 .iter()
@@ -265,11 +283,16 @@ impl Application {
                 .default_days
                 .is_some_and(|days| !(1..=90).contains(&days))
             || !(self.refresh_seconds == 0 || (15..=300).contains(&self.refresh_seconds))
-            || !(1..=8).contains(&self.widgets.len())
-            || !(1..=6).contains(&self.datasets.len())
+            || self.widgets.len() > 8
+            || (self.widgets.is_empty() && self.program.is_none())
+            || self.datasets.len() > 6
+            || (self.datasets.is_empty() && self.program.is_none())
             || self.features.iter().collect::<HashSet<_>>().len() != self.features.len()
         {
             return Err("A definição contém título, período, atualização ou layout inválido");
+        }
+        if let Some(program) = &self.program {
+            program.validate()?;
         }
         if self
             .replaces_tab
@@ -291,10 +314,11 @@ impl Application {
             {
                 return Err("Identificador de dataset inválido ou repetido");
             }
-            if !self
-                .widgets
-                .iter()
-                .any(|widget| widget.dataset == dataset.id)
+            if self.program.is_none()
+                && !self
+                    .widgets
+                    .iter()
+                    .any(|widget| widget.dataset == dataset.id)
             {
                 return Err("Dataset sem uso no layout");
             }
@@ -390,6 +414,65 @@ impl Application {
         }
         Ok(json!({"datasets":values,"as_of":Utc::now()}))
     }
+
+    async fn run_code(
+        &self,
+        snapshot: &Value,
+        filters: &Filters,
+        csv: Option<&str>,
+        action: Option<&str>,
+    ) -> Result<Vec<crate::extension_code::Section>, &'static str> {
+        let program = self
+            .program
+            .clone()
+            .ok_or("Esta tela não tem código próprio")?;
+        if csv.is_some() && program.upload_label.is_none() {
+            return Err("Esta tela não recebe arquivos");
+        }
+        let rows = crate::extension_code::csv_rows(csv)?;
+        let mut data =
+            json!({"datasets":snapshot["datasets"],"filters":filters,"upload":rows,"action":null});
+        let action = action.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let initial = program.view(data.clone())?;
+            let Some(action) = action else {
+                return Ok(initial);
+            };
+            if !initial.iter().any(|section| section.has_button(&action)) {
+                return Err("A ação não está disponível nesta tela.");
+            }
+            data["action"] = json!(action);
+            program.view(data)
+        })
+        .await
+        .map_err(|_| "A execução da tela não concluiu")?
+    }
+
+    async fn check_code(
+        &self,
+        snapshot: &Value,
+        filters: &Filters,
+        requires_table: bool,
+    ) -> Result<(), &'static str> {
+        if let Some(program) = &self.program {
+            let empty = self.run_code(snapshot, filters, None, None).await?;
+            let sections = if let Some(sample) = program.sample_csv.as_deref() {
+                self.run_code(snapshot, filters, Some(sample), None).await?
+            } else {
+                empty
+            };
+            if requires_table
+                && !self
+                    .widgets
+                    .iter()
+                    .any(|widget| widget.kind == WidgetKind::Table)
+                && !sections.iter().any(|section| section.has_table())
+            {
+                return Err("O código não exibiu a tabela exigida no cenário de teste");
+            }
+        }
+        Ok(())
+    }
 }
 
 fn editable_tabs(area: &str) -> &'static [&'static str] {
@@ -408,6 +491,25 @@ pub fn previous_application(artifact: &Value) -> Value {
 
 pub fn authoring_tabs(area: &str) -> &'static [&'static str] {
     editable_tabs(area)
+}
+
+pub async fn area_extensions(
+    pool: &PgPool,
+    area: &str,
+    exclude: Uuid,
+) -> Result<Vec<Value>, sqlx::Error> {
+    let artifacts: Vec<Value> = sqlx::query_scalar("SELECT published_artifact FROM tasks
+        WHERE area=$1 AND id<>$2 AND published_artifact IS NOT NULL ORDER BY updated_at DESC LIMIT 5")
+        .bind(area).bind(exclude).fetch_all(pool).await?;
+    let mut result = Vec::new();
+    for source in artifacts.iter().filter_map(verified) {
+        result.push(json!({
+            "path":path(&source.area,source.task_id),"title":source.app.title,
+            "widgets":source.app.widgets,"features":source.app.features,
+            "program_files":source.app.program.as_ref().map(|program| program.references())
+        }));
+    }
+    Ok(result)
 }
 
 fn path(area: &str, id: Uuid) -> String {
@@ -550,9 +652,14 @@ pub async fn verify_directory(root: &FsPath, live_data: bool) -> Result<(), Stri
                     - chrono::Duration::days(source.app.default_days.unwrap_or(30) - 1),
                 date_to: today,
             };
-            source
+            let snapshot = source
                 .app
                 .data(&pool, &source.area, &filters)
+                .await
+                .map_err(|error| format!("Extensão {id}: {error}"))?;
+            source
+                .app
+                .check_code(&snapshot, &filters, false)
                 .await
                 .map_err(|error| format!("Extensão {id}: {error}"))?;
         }
@@ -584,11 +691,18 @@ pub async fn check(
         date_to: today,
     };
     let pool = mirror::pool().map_err(|_| "Conexão com o espelho indisponível")?;
-    source.app.data(&pool, &source.area, &filters).await?;
+    let snapshot = source.app.data(&pool, &source.area, &filters).await?;
+    let requires_table = task["spec"]["build_checks"]["required_widgets"]
+        .as_array()
+        .is_some_and(|widgets| widgets.iter().any(|kind| kind == "table"));
+    source
+        .app
+        .check_code(&snapshot, &filters, requires_table)
+        .await?;
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Filters {
     branch_ids: Vec<String>,
@@ -603,6 +717,8 @@ struct DataFilters {
     branch_ids: Option<Vec<String>>,
     date_from: NaiveDate,
     date_to: NaiveDate,
+    upload_csv: Option<String>,
+    action: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -699,7 +815,8 @@ async fn definition(
         .collect();
     Ok(Json(json!({"title":source.app.title,"area":source.area,
         "default_days":source.app.default_days,"refresh_seconds":source.app.refresh_seconds,
-        "widgets":widgets,"features":source.app.features})))
+        "widgets":widgets,"features":source.app.features,
+        "upload_label":source.app.program.as_ref().and_then(|program| program.upload_label.as_deref())})))
 }
 
 async fn data(
@@ -713,6 +830,8 @@ async fn data(
 }
 
 async fn snapshot(source: &Source, session: &Session, filters: DataFilters) -> ApiResult<Value> {
+    let request_csv = filters.upload_csv;
+    let action = filters.action;
     let mut branch_ids = match (filters.branch_id, filters.branch_ids) {
         (Some(branch), None) => vec![branch],
         (None, Some(branches)) => branches,
@@ -738,11 +857,22 @@ async fn snapshot(source: &Source, session: &Session, filters: DataFilters) -> A
         date_from: filters.date_from,
         date_to: filters.date_to,
     };
-    source
+    let mut result = source
         .app
         .data(&mirror, &source.area, &filters)
         .await
-        .map_err(|_| UNAVAILABLE)
+        .map_err(|_| UNAVAILABLE)?;
+    if source.app.program.is_some() {
+        let sections = source
+            .app
+            .run_code(&result, &filters, request_csv.as_deref(), action.as_deref())
+            .await
+            .map_err(bad)?;
+        result["sections"] = json!(sections);
+    } else if request_csv.is_some() || action.is_some() {
+        return Err(bad("Esta tela não recebe arquivos ou ações personalizadas"));
+    }
+    Ok(result)
 }
 
 async fn export_xlsx(

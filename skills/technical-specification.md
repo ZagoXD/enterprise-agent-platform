@@ -10,4 +10,6 @@ Para métricas fiscais, explicite o status de cada soma, a granularidade e o per
 
 Use componentes e convenções que já existem no portal. As ações de tema e exportação pertencem à tela da extensão. Proponha validação de responsividade, consistência com a paleta, acesso à área e critérios de aceite. QA e CI conferem a publicação da revisão aprovada.
 
+Um fluxo novo na área pode ser desenvolvido com código próprio. Use o contrato `extension-program.md`. Para comparação de CSV, especifique a entrada, a chave de correspondência, os dados do espelho, a regra de comparação, os estados da interface e exemplos sintéticos para o QA. Reutilize o seletor de arquivo, os controles e os componentes de visualização compartilhados.
+
 Para baixar a nota individual no sandbox, use `invoice_pdf`. Uma tabela de `invoices` sem agregação precisa selecionar `branch_id`, `document`, `series`, `issued_on` e `status`, com os mesmos aliases e `grain: none`. O portal deriva o botão, verifica a identidade da nota e gera um documento individual de demonstração para emitidas. A impressão da tela é outro recurso. A entrega de DANFE oficial depende de fonte fiscal autorizada.
