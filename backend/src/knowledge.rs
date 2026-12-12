@@ -172,6 +172,37 @@ pub fn routes() -> Router<App> {
             get(memory).patch(change_memory).delete(delete_memory),
         )
         .route("/api/admin/audit", get(audit))
+        .route("/api/admin/assistant", get(assistant_admin))
+}
+
+async fn assistant_admin(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+) -> ApiResult<Json<Value>> {
+    if !session.user.admin() {
+        return Err(forbidden());
+    }
+    let memory_counts: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('area',area,'scope',scope,'status',status,'count',count(*))
+         FROM memory_entries WHERE expires_at IS NULL OR expires_at>now()
+         GROUP BY area,scope,status ORDER BY area,scope,status",
+    )
+    .fetch_all(&app.db)
+    .await?;
+    let shared: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('id',id,'area',area,'scope',scope,'body',body,'updated_at',updated_at)
+         FROM memory_entries WHERE status='approved' AND scope IN ('setorial','corporativo')
+           AND (expires_at IS NULL OR expires_at>now()) ORDER BY updated_at DESC LIMIT 100",
+    ).fetch_all(&app.db).await?;
+    let approved_documents: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT document_id) FROM playbook_versions WHERE status='approved'",
+    )
+    .fetch_one(&app.db)
+    .await?;
+    Ok(Json(
+        json!({"mode":app.llm_mode, "model":if app.llm_mode == "real" { Some(crate::config("OPENAI_CHAT_MODEL","")) } else { None },
+        "approved_documents":approved_documents,"memory_counts":memory_counts,"shared_memories":shared}),
+    ))
 }
 
 pub async fn area(

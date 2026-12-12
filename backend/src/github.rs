@@ -238,6 +238,21 @@ fn sha<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
 }
 
 fn approved(task: &Value) -> Option<(&str, &str, &str)> {
+    let branch = task["branch"].as_str()?;
+    if branch != hub::task_branch(task)? {
+        return None;
+    }
+    let artifact = &task["artifact"];
+    if task["kind"] == crate::generated::KIND {
+        let path = crate::generated::publishable_path(task)?;
+        return (task["mode"] == "real" && task["qa_hash"] == artifact["sha256"]).then(|| {
+            (
+                branch,
+                path,
+                artifact["content"].as_str().unwrap_or_default(),
+            )
+        });
+    }
     let (area, name, content) = match task["kind"].as_str()? {
         "invoice_dashboard" => (
             "comercial",
@@ -251,13 +266,8 @@ fn approved(task: &Value) -> Option<(&str, &str, &str)> {
         ),
         _ => return None,
     };
-    let id = uuid::Uuid::parse_str(task["id"].as_str()?).ok()?;
-    let revision = task["revision"].as_u64()?;
-    let branch = task["branch"].as_str()?;
-    let artifact = &task["artifact"];
     let digest = format!("{:x}", Sha256::digest(content));
     (task["area"] == area
-        && branch == format!("agents/{area}/{id}-r{revision}")
         && artifact["path"] == name
         && artifact["content"] == content
         && artifact["sha256"] == digest
@@ -280,7 +290,7 @@ pub async fn preflight() -> Result<(), String> {
 
 pub async fn step(pool: &PgPool, profile: &str, task: Value) -> Result<Value, String> {
     let Some((branch, path, content)) = approved(&task) else {
-        return Ok(blocked("Manifesto fora do catálogo."));
+        return Ok(blocked("Artefato fora do escopo ou com hash divergente."));
     };
     let gateway = Gateway::connect().await?;
     if profile == "merge" {
@@ -291,10 +301,30 @@ pub async fn step(pool: &PgPool, profile: &str, task: Value) -> Result<Value, St
     }
     let current = gateway.branch().await?;
     let base = sha(&current["commit"], "sha")?;
+    if task["kind"] == crate::generated::KIND {
+        let (status, marker) = gateway
+            .call(
+                Method::GET,
+                &format!("/contents/portal/extensions/README.md?ref={base}"),
+                None,
+            )
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(blocked(
+                "A main ainda não contém o suporte às extensões geradas.",
+            ));
+        }
+        if !status.is_success() || marker["type"] != "file" {
+            return Err("Falha ao confirmar o suporte na branch base.".into());
+        }
+    }
     if task["base_sha"]
         .as_str()
         .is_some_and(|recorded| recorded != base)
     {
+        if task["kind"] == crate::generated::KIND && task["pr_number"].is_u64() {
+            return replace_base(pool, &gateway, &task, "ci").await;
+        }
         return Ok(blocked("Main alterada, uma revisão é necessária."));
     }
     let reference = format!("/git/ref/heads/{branch}");
@@ -407,17 +437,45 @@ pub async fn step(pool: &PgPool, profile: &str, task: Value) -> Result<Value, St
             return Ok(blocked("Publicação revogada."));
         }
         let id = task["id"].as_str().unwrap_or_default();
-        let (state,pr)=gateway.call(Method::POST,"/pulls",Some(json!({"title":format!("Sandbox · extensão {id}"),
-            "head":branch,"base":gateway.base,"body":format!("Tarefa sintética {id}.\n\nArtefato de catálogo: {path}\n\nSHA-256 revisado por QA: {}",task["qa_hash"])}))).await?;
+        let (state,pr)=gateway.call(Method::POST,"/pulls",Some(json!({"title":format!("{} · extensão {}",task["code"].as_str().unwrap_or("Okubo"), &id.chars().take(8).collect::<String>()),
+            "head":branch,"base":gateway.base,"draft":false,"body":format!("Tarefa {id}.\n\nArquivo aprovado: {path}\n\nSHA-256 revisado por QA: {}",task["qa_hash"])}))).await?;
         if !state.is_success() {
             return Err("PR indisponível. A próxima consulta fará a reconciliação.".into());
         }
         pr
     };
-    if !valid_pr(&gateway, &pr, branch, &head) || pr["state"] != "open" || pr["draft"] == true {
-        return Ok(blocked("PR fechado, em rascunho ou fora do escopo."));
+    if !valid_pr(&gateway, &pr, branch, &head) || pr["draft"] == true {
+        return Ok(blocked("PR em rascunho ou fora do escopo."));
     }
     let result = gateway.checks(&head, "pull_request").await?;
+    if result == Check::Failed
+        && task["kind"] == crate::generated::KIND
+        && pr["merged_at"].is_null()
+    {
+        if pr["state"] == "open" {
+            if !hub::authorize_gateway(pool, &task, "ci").await {
+                return Ok(blocked("Publicação revogada."));
+            }
+            let number = pr["number"].as_u64().ok_or("PR sem número.")?;
+            let (status, closed) = gateway
+                .call(
+                    Method::PATCH,
+                    &format!("/pulls/{number}"),
+                    Some(json!({"state":"closed"})),
+                )
+                .await?;
+            if !status.is_success() || closed["state"] != "closed" || !closed["merged_at"].is_null()
+            {
+                return Err("Não foi possível encerrar o PR reprovado.".into());
+            }
+        }
+        return Ok(json!({"state":"rework","base_sha":base,"head_sha":head,
+            "pr_number":pr["number"],"pr_url":pr["html_url"],
+            "details":{"check":gateway.check,"reason":"O CI do PR reprovou o arquivo da extensão.","head_sha":head}}));
+    }
+    if pr["state"] != "open" {
+        return Ok(blocked("O PR da tarefa foi fechado."));
+    }
     Ok(
         json!({"state":match result {Check::Pending=>"pending",Check::Passed=>"passed",Check::Failed=>"failed"},
         "base_sha":base,"head_sha":head,"pr_number":pr["number"],"pr_url":pr["html_url"],
@@ -478,6 +536,48 @@ fn valid_pr(gateway: &Gateway, pr: &Value, branch: &str, head: &str) -> bool {
         && pr["head"]["sha"] == head
 }
 
+async fn replace_base(
+    pool: &PgPool,
+    gateway: &Gateway,
+    task: &Value,
+    profile: &str,
+) -> Result<Value, String> {
+    if task["publication_attempt"].as_u64().unwrap_or(0) >= 3 {
+        return Ok(blocked(
+            "A main avançou repetidamente. Limite de republicações atingido.",
+        ));
+    }
+    let number = task["pr_number"].as_u64().ok_or("PR anterior ausente.")?;
+    let branch = task["branch"].as_str().ok_or("Branch anterior ausente.")?;
+    let head = sha(task, "head_sha")?;
+    let endpoint = format!("/pulls/{number}");
+    let pr = gateway.get(&endpoint).await?;
+    if !valid_pr(gateway, &pr, branch, head) {
+        return Ok(blocked("O PR anterior divergiu do artefato aprovado."));
+    }
+    if pr["merged"] == true {
+        return Ok(if profile == "merge" {
+            json!({"state":"pending"})
+        } else {
+            blocked("O PR foi integrado antes da validação do gateway.")
+        });
+    }
+    if pr["state"] == "open" {
+        if !hub::authorize_gateway(pool, task, profile).await {
+            return Ok(blocked("Autorização de publicação expirou."));
+        }
+        let (status, closed) = gateway
+            .call(Method::PATCH, &endpoint, Some(json!({"state":"closed"})))
+            .await?;
+        if !status.is_success() || closed["state"] != "closed" || !closed["merged_at"].is_null() {
+            return Err("Não foi possível fechar o PR da base anterior.".into());
+        }
+    }
+    Ok(
+        json!({"state":"rebase","details":{"previous_pr":number,"previous_url":pr["html_url"],"previous_head":head}}),
+    )
+}
+
 async fn merge(
     pool: &PgPool,
     gateway: &Gateway,
@@ -498,20 +598,23 @@ async fn merge(
     let merged = if pr["merged"] == true {
         sha(&pr, "merge_commit_sha")?.to_owned()
     } else {
-        if !gateway.protection().await?
-            || pr["state"] != "open"
-            || pr["draft"] == true
-            || pr["mergeable"] == false
-        {
+        if !gateway.protection().await? || pr["state"] != "open" || pr["draft"] == true {
             return Ok(blocked("Proteções ou mergeabilidade recusaram a operação."));
         }
         if pr["mergeable"].is_null() {
             return Ok(json!({"state":"pending"}));
         }
         let current = gateway.branch().await?;
-        if sha(&current["commit"], "sha")? != base
-            || !verify_commit(gateway, base, head, path, content).await?
-        {
+        if sha(&current["commit"], "sha")? != base {
+            if task["kind"] == crate::generated::KIND {
+                return replace_base(pool, gateway, task, "merge").await;
+            }
+            return Ok(blocked("A base do PR avançou."));
+        }
+        if pr["mergeable"] == false {
+            return Ok(blocked("GitHub identificou conflito no PR."));
+        }
+        if !verify_commit(gateway, base, head, path, content).await? {
             return Ok(blocked("Base avançou ou artefato foi alterado."));
         }
         match gateway.checks(head, "pull_request").await? {
@@ -556,6 +659,22 @@ async fn merge(
         Check::Failed => "failed",
         Check::Passed => "merged",
     };
+    if state == "merged" {
+        let file = gateway
+            .get(&format!("/contents/{path}?ref={merged}"))
+            .await?;
+        let bytes = STANDARD.decode(
+            file["content"]
+                .as_str()
+                .unwrap_or_default()
+                .replace('\n', ""),
+        );
+        if file["type"] != "file" || !bytes.is_ok_and(|bytes| bytes == content.as_bytes()) {
+            return Ok(blocked(
+                "O commit integrado diverge do artefato que o QA aprovou.",
+            ));
+        }
+    }
     Ok(
         json!({"state":state,"merged_sha":merged,"details":{"check":gateway.check,"source":"push","mode":"real","sha":merged}}),
     )
@@ -579,6 +698,35 @@ mod tests {
             "qa_hash":digest,"artifact":{"path":"portal/src/modules/compras/agent-feature.json","content":content,"sha256":digest}});
         assert!(approved(&task).is_some());
         task["artifact"]["path"] = json!(".github/workflows/ci.yml");
+        assert!(approved(&task).is_none());
+    }
+
+    #[test]
+    fn generated_artifact_requires_approved_path_identity_and_digest() {
+        let id = uuid::Uuid::new_v4();
+        let path = crate::generated::artifact_path("comercial", id);
+        let mut task = json!({"id":id,"revision":2,"area":"comercial","kind":"generated_app","mode":"real",
+            "review_cycle":1,"publication_attempt":1,"branch":format!("agents/comercial/{id}-r2-c1-p1"),
+            "spec":{"allowed_paths":[path]}});
+        task["artifact"] = crate::generated::artifact(&task,json!({
+            "title":"Contagem","default_days":30,"refresh_seconds":30,
+            "widgets":[{"kind":"metric","title":"Notas","dataset":"invoices","category":"","value":"quantity","format":"number"}],
+            "datasets":[{"id":"invoices","query":{"table":"invoices","dimensions":[],
+                "measures":[{"operation":"count","column":null,"alias":"quantity"}],"filters":[],"order_by":[]}}]
+        })).unwrap();
+        task["qa_hash"] = task["artifact"]["sha256"].clone();
+        assert_eq!(approved(&task).unwrap().1, path);
+        let mut altered = task.clone();
+        altered["qa_hash"] = json!("replaced");
+        assert!(approved(&altered).is_none());
+        let mut altered = task.clone();
+        altered["branch"] = json!("main");
+        assert!(approved(&altered).is_none());
+        let mut altered = task.clone();
+        altered["artifact"]["path"] = json!(".github/workflows/ci.yml");
+        altered["spec"]["allowed_paths"] = json!([".github/workflows/ci.yml"]);
+        assert!(approved(&altered).is_none());
+        task["mode"] = json!("local");
         assert!(approved(&task).is_none());
     }
 

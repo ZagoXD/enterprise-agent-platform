@@ -19,3 +19,5 @@ AUTO_MERGE_LOW_RISK=false
 ```
 
 O polling usa tokens curtos emitidos para o único repositório. A verificação da etapa de PR correlaciona workflow, job, origem e SHA. O gateway confirma a presença do merge na main e o check do evento push. A aprovação de TI vale para a revisão, hash e head exibidos no cartão. Se o GitHub exigir aprovação humana própria, cumpra essa etapa no PR. [GitHub Apps e tokens de instalação](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) · [Rulesets no GitHub](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets).
+
+Para as extensões geradas no chat, `AUTO_MERGE_GENERATED_APPS=true` permite a integração automática de tarefas de baixo risco sob as regras da main. O primeiro PR de uma extensão requer que a main já contenha o suporte a `portal/extensions/`. Quando o CI reprova uma extensão, o gateway encerra aquele PR e envia a evidência ao Dev. Se a main avançar, o gateway abre outro PR a partir da base atual com o mesmo arquivo revisado pelo QA.

@@ -34,6 +34,7 @@ jobs:
           pwsh -NoProfile -File scripts/sandbox.ps1 setup
           echo "HUB_MOCK_QA_FAIL_FIRST=true" >> .env
           pwsh -NoProfile -File scripts/sandbox.ps1 up
+          docker compose exec -T portal enterprise-portal verify-extensions-data
           node tests/integration/smoke.mjs > "$RUNNER_TEMP/sandbox-smoke.json"
           cat "$RUNNER_TEMP/sandbox-smoke.json"
       - name: PostgreSQL contracts

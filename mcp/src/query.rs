@@ -265,6 +265,10 @@ async fn invoice_summary(
         ) SELECT jsonb_build_object(
             'count', coalesce(sum(count), 0),
             'total_cents', coalesce(sum(total_cents), 0),
+            'cancelled_count', (
+                SELECT coalesce(sum(cancelled_count), 0)::bigint
+                FROM api.invoice_cancellations WHERE branch_id=$1 AND issued_on BETWEEN $2 AND $3
+            ),
             'series', coalesce(jsonb_agg(to_jsonb(grouped) ORDER BY key), '[]')
         ) FROM grouped
     "#,

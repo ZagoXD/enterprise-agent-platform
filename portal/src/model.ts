@@ -27,6 +27,7 @@ export const dateTime = (value: string) => new Intl.DateTimeFormat('pt-BR', {
 
 export const stages = [
   { id: 'draft', title: 'Rascunho', statuses: ['DRAFT', 'BACKLOG'], tone: 'slate' },
+  { id: 'triage', title: 'Triagem da TI', statuses: ['BACKLOG'], tone: 'amber' },
   { id: 'ready', title: 'Prontas', statuses: ['READY'], tone: 'blue' },
   { id: 'work', title: 'Em desenvolvimento', statuses: ['PLANNING', 'DEVELOPING'], tone: 'purple' },
   { id: 'review', title: 'Revisão', statuses: ['QA_QUEUED', 'QA_REVIEW', 'CHANGES_REQUESTED'], tone: 'amber' },

@@ -1,3 +1,4 @@
+use crate::{generated, mirror};
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query},
@@ -53,6 +54,48 @@ impl From<sqlx::Error> for HubError {
 const FORBIDDEN: HubError = HubError(StatusCode::FORBIDDEN, "Acesso negado");
 const CONFLICT: HubError = HubError(StatusCode::CONFLICT, "A revisão ou etapa mudou");
 const INVALID: HubError = HubError(StatusCode::BAD_REQUEST, "Dados da solicitação inválidos");
+const REVIEW_ONLY: HubError = HubError(
+    StatusCode::CONFLICT,
+    "Rascunho disponível somente para revisão",
+);
+const DESIGN_REVIEW: &str = "design_review";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewPlan {
+    title: String,
+    objective: String,
+    scope: Vec<String>,
+    acceptance_criteria: Vec<String>,
+    dependencies: Vec<String>,
+    build_checks: Option<generated::BuildChecks>,
+}
+
+impl ReviewPlan {
+    pub fn spec(&self, area: &str) -> Result<Value, HubError> {
+        if !valid_text(&self.title, 140)
+            || !valid_text(&self.objective, 1400)
+            || self.scope.is_empty()
+            || self.acceptance_criteria.is_empty()
+            || self
+                .build_checks
+                .as_ref()
+                .is_some_and(|checks| !checks.is_valid())
+            || [&self.scope, &self.acceptance_criteria, &self.dependencies]
+                .iter()
+                .any(|items| items.len() > 8 || items.iter().any(|item| !valid_text(item, 500)))
+        {
+            return Err(INVALID);
+        }
+        Ok(json!({
+            "title": self.title.trim(), "area": area, "objective": self.objective.trim(),
+            "scope": self.scope, "acceptance_criteria": self.acceptance_criteria,
+            "dependencies": self.dependencies, "allowed_paths": [], "priority": "normal",
+            "budget_cents": env_money("MAX_TASK_COST_USD", 300),
+            "review_only": true, "build_checks": self.build_checks
+        }))
+    }
+}
 
 const SKILL: &str = include_str!("../../skills/development.md");
 const EVENT_PROJECTION: &str = "to_jsonb(e) - 'task_id'";
@@ -65,6 +108,7 @@ where
         .route("/api/tasks", get(list_tasks).post(draft))
         .route("/api/tasks/{id}", get(detail).patch(edit))
         .route("/api/tasks/{id}/submit", post(submit))
+        .route("/api/tasks/{id}/triage", post(triage))
         .route("/api/tasks/{id}/comments", post(comment))
         .route("/api/tasks/{id}/approve", post(approve))
         .route("/api/tasks/{id}/cancel", post(cancel))
@@ -72,6 +116,7 @@ where
         .route("/api/tasks/{id}/events", get(events_feed))
         .route("/api/tasks/{id}/artifact", get(artifact))
         .route("/api/admin/workers", get(admin_workers))
+        .route("/api/admin/agent-logs", get(agent_logs))
         .route("/api/admin/orchestration", patch(admin_update))
 }
 
@@ -125,16 +170,21 @@ fn spec_for(
     budget_cents: i32,
 ) -> Result<Value, HubError> {
     let (area, _, path, sources) = catalog(kind).ok_or(INVALID)?;
-    let (scope, acceptance) = if kind == "invoice_dashboard" {
+    let (scope, acceptance, out_of_scope) = if kind == "invoice_dashboard" {
         (
             vec![
                 "Total de notas e valor emitido",
-                "Gráfico diário e filtros de filial e data",
+                "Barras diárias por data de emissão, com filtros de filial e período",
             ],
             vec![
                 "Totais conferem com o ERP simulado",
                 "Atualiza a cada 30 segundos",
                 "Filial fora do escopo é negada",
+            ],
+            vec![
+                "Comparação por status definida na extensão gerada pelo assistente",
+                "Escrita no ERP",
+                "Alterações em outros setores",
             ],
         )
     } else {
@@ -145,11 +195,12 @@ fn spec_for(
                 "Planilha abre no Excel",
                 "Filial fora do escopo é negada",
             ],
+            vec!["Escrita no ERP", "Alterações em outros setores"],
         )
     };
     Ok(json!({
         "title": title.trim(), "area": area, "objective": description.trim(), "scope": scope,
-        "out_of_scope": ["Escrita no ERP", "Alterações em outros setores"],
+        "out_of_scope": out_of_scope,
         "data_sources": sources, "acceptance_criteria": acceptance, "allowed_paths": [path],
         "risk": "low", "priority": priority, "dependencies": [], "budget_cents": budget_cents,
     }))
@@ -199,7 +250,8 @@ fn writable(actor: &Actor, task: &Value) -> Result<(), HubError> {
 
 fn visible(mut task: Value, actor: &Actor) -> Value {
     if let Some(fields) = task.as_object_mut() {
-        let can_submit = matches!(fields["status"].as_str(), Some("DRAFT" | "BACKLOG"))
+        let can_submit = fields["kind"] != DESIGN_REVIEW
+            && matches!(fields["status"].as_str(), Some("DRAFT" | "BACKLOG"))
             && (actor.is_admin || fields["requester_id"] == actor.id.to_string());
         if !can_submit {
             fields.remove("nonce");
@@ -286,22 +338,51 @@ pub async fn create_draft(
     if !valid_text(title, 140) || !valid_text(description, 4000) {
         return Err(INVALID);
     }
-    let budget = env_money("MAX_TASK_COST_USD", 300);
-    let spec = spec_for(kind, title, description, "normal", budget)?;
+    let spec = spec_for(
+        kind,
+        title,
+        description,
+        "normal",
+        env_money("MAX_TASK_COST_USD", 300),
+    )?;
+    let mut tx = pool.begin().await?;
+    let response = insert_draft(&mut tx, actor, kind, prefix, &spec).await?;
+    tx.commit().await?;
+    Ok(response)
+}
+
+pub async fn create_review_draft(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+    spec: &Value,
+) -> Result<Value, HubError> {
+    if !(actor.can_write || actor.is_admin) || spec["area"] != actor.area {
+        return Err(FORBIDDEN);
+    }
+    insert_draft(tx, actor, DESIGN_REVIEW, "REV", spec).await
+}
+
+async fn insert_draft(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+    kind: &str,
+    prefix: &str,
+    spec: &Value,
+) -> Result<Value, HubError> {
     let id = Uuid::new_v4();
     let mode = if is_real("GITHUB_MODE") {
         "real"
     } else {
         "mock"
     };
-    let mut tx = pool.begin().await?;
     sqlx::query("INSERT INTO tasks(id,code,area,requester_id,title,description,kind,status,nonce,spec,budget_cents,mode) VALUES($1,$2 || '-' || nextval('task_code_seq')::text,$3,$4,$5,$6,$7,'DRAFT',$8,$9,$10,$11)")
-        .bind(id).bind(prefix).bind(area).bind(actor.id).bind(title.trim()).bind(description.trim())
-        .bind(kind).bind(Uuid::new_v4()).bind(&spec).bind(budget).bind(mode)
-        .execute(&mut *tx).await?;
-    save_revision(&mut tx, id, 1, actor.id, &spec).await?;
+        .bind(id).bind(prefix).bind(spec["area"].as_str()).bind(actor.id)
+        .bind(spec["title"].as_str()).bind(spec["objective"].as_str()).bind(kind)
+        .bind(Uuid::new_v4()).bind(spec).bind(spec["budget_cents"].as_i64().ok_or(INVALID)? as i32)
+        .bind(mode).execute(&mut **tx).await?;
+    save_revision(tx, id, 1, actor.id, spec).await?;
     event(
-        &mut tx,
+        tx,
         id,
         Some(actor.id),
         None,
@@ -310,9 +391,7 @@ pub async fn create_draft(
         json!({}),
     )
     .await?;
-    let response = visible(load_task(&mut tx, id).await?, actor);
-    tx.commit().await?;
-    Ok(response)
+    Ok(visible(load_task(tx, id).await?, actor))
 }
 
 pub async fn submit_draft(
@@ -325,6 +404,15 @@ pub async fn submit_draft(
     let mut tx = pool.begin().await?;
     let task = load_task(&mut tx, id).await?;
     writable(actor, &task)?;
+    if task["kind"] == DESIGN_REVIEW {
+        return Err(REVIEW_ONLY);
+    }
+    if task["kind"] == generated::KIND && !is_real("LLM_MODE") {
+        return Err(HubError(
+            StatusCode::CONFLICT,
+            "Ative o modo OpenAI real para executar a proposta",
+        ));
+    }
     if rev(&task) != revision || uuid(&task, "nonce")? != nonce {
         return Err(CONFLICT);
     }
@@ -392,6 +480,123 @@ async fn submit(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TriageInput {
+    revision: i32,
+}
+
+async fn triage(
+    Extension(pool): Extension<PgPool>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<TriageInput>,
+) -> Result<Json<Value>, HubError> {
+    Ok(Json(
+        submit_review(&pool, &actor, id, input.revision).await?,
+    ))
+}
+
+pub async fn submit_review(
+    pool: &PgPool,
+    actor: &Actor,
+    id: Uuid,
+    revision: i32,
+) -> Result<Value, HubError> {
+    let mut tx = pool.begin().await?;
+    let task = load_task(&mut tx, id).await?;
+    writable(actor, &task)?;
+    let current = status(&task);
+    if task["kind"] != DESIGN_REVIEW
+        || rev(&task) != revision
+        || !matches!(current, "DRAFT" | "BACKLOG")
+    {
+        return Err(CONFLICT);
+    }
+    if task["triage_submitted_at"].is_null() {
+        sqlx::query("UPDATE tasks SET triage_submitted_at=now() WHERE id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        transition(
+            &mut tx,
+            id,
+            Some(actor.id),
+            current,
+            "BACKLOG",
+            "Proposta publicada para triagem da TI",
+            json!({}),
+        )
+        .await?;
+    }
+    let response = visible(load_task(&mut tx, id).await?, actor);
+    tx.commit().await?;
+    Ok(response)
+}
+
+pub async fn execute_review(
+    pool: &PgPool,
+    actor: &Actor,
+    id: Uuid,
+    revision: i32,
+) -> Result<Value, HubError> {
+    if !is_real("LLM_MODE") {
+        return Err(HubError(
+            StatusCode::CONFLICT,
+            "Ative o modo OpenAI real para executar a proposta",
+        ));
+    }
+    let mut tx = pool.begin().await?;
+    let task = load_task(&mut tx, id).await?;
+    writable(actor, &task)?;
+    let current = status(&task);
+    if task["kind"] == generated::KIND
+        && revision.checked_add(1) == Some(rev(&task))
+        && !matches!(current, "BACKLOG" | "DRAFT" | "CANCELLED")
+    {
+        return Ok(visible(task, actor));
+    }
+    if task["kind"] != DESIGN_REVIEW
+        || rev(&task) != revision
+        || !matches!(current, "DRAFT" | "BACKLOG")
+    {
+        return Err(CONFLICT);
+    }
+    let next_revision = revision.checked_add(1).ok_or(CONFLICT)?;
+    let area = task["area"].as_str().ok_or(INVALID)?;
+    let mut spec = task["spec"].clone();
+    spec["review_only"] = json!(false);
+    spec["allowed_paths"] = json!([generated::artifact_path(area, id)]);
+    let mode = if is_real("GITHUB_MODE") {
+        "real"
+    } else {
+        "local"
+    };
+    sqlx::query("UPDATE tasks SET kind=$2,mode=$6,revision=$3,spec=$4,nonce=$5,triage_submitted_at=NULL WHERE id=$1")
+        .bind(id).bind(generated::KIND).bind(next_revision).bind(&spec).bind(Uuid::new_v4()).bind(mode)
+        .execute(&mut *tx).await?;
+    save_revision(&mut tx, id, next_revision, actor.id, &spec).await?;
+    sqlx::query("UPDATE task_revisions SET approved_at=now() WHERE task_id=$1 AND revision=$2")
+        .bind(id)
+        .bind(next_revision)
+        .execute(&mut *tx)
+        .await?;
+    transition(
+        &mut tx,
+        id,
+        Some(actor.id),
+        current,
+        "READY",
+        "Rascunho aprovado para implementação pelos agentes",
+        json!({}),
+    )
+    .await?;
+    enqueue(&mut tx, id, next_revision, "dev").await?;
+    let task = visible(load_task(&mut tx, id).await?, actor);
+    tx.commit().await?;
+    Ok(task)
+}
+
+#[derive(Deserialize)]
 struct Filters {
     area: Option<String>,
     status: Option<String>,
@@ -417,7 +622,8 @@ async fn list_tasks(
         return Err(FORBIDDEN);
     }
     let tasks = sqlx::query_scalar::<_, Value>(
-        "SELECT to_jsonb(t) - 'artifact' - 'qa_hash' FROM tasks t
+        "SELECT (to_jsonb(t) - 'artifact' - 'qa_hash') ||
+         jsonb_build_object('activity',(SELECT activity FROM task_worker_activity WHERE task_id=t.id)) FROM tasks t
          WHERE ($1 OR area=$2) AND ($3::text IS NULL OR area=$3)
            AND ($4::text IS NULL OR status=$4) AND ($5::text IS NULL OR priority=$5)
            AND ($6::uuid IS NULL OR requester_id=$6)
@@ -444,7 +650,9 @@ async fn list_tasks(
 
 async fn request_task(pool: &PgPool, actor: &Actor, id: Uuid) -> Result<Value, HubError> {
     let task = sqlx::query_scalar::<_, Value>(
-        "SELECT to_jsonb(t) - 'artifact' - 'qa_hash' FROM tasks t WHERE id=$1",
+        "SELECT (to_jsonb(t) - 'artifact' - 'qa_hash') ||
+         jsonb_build_object('activity',(SELECT activity FROM task_worker_activity WHERE task_id=t.id))
+         FROM tasks t WHERE id=$1",
     )
     .bind(id)
     .fetch_one(pool)
@@ -517,14 +725,23 @@ async fn edit(
         return Err(INVALID);
     }
     let revision = input.revision + 1;
-    let spec = spec_for(
-        task["kind"].as_str().ok_or(INVALID)?,
-        &input.title,
-        &input.description,
-        priority,
-        task["budget_cents"].as_i64().unwrap_or(300) as i32,
-    )?;
-    sqlx::query("UPDATE tasks SET title=$2, description=$3, priority=$4, spec=$5, revision=$6, nonce=$7, review_cycle=0, artifact=NULL, qa_hash=NULL, branch=NULL, base_sha=NULL, head_sha=NULL WHERE id=$1")
+    let review = task["kind"] == DESIGN_REVIEW;
+    let spec = if review || task["kind"] == generated::KIND {
+        let mut spec = task["spec"].clone();
+        spec["title"] = json!(input.title.trim());
+        spec["objective"] = json!(input.description.trim());
+        spec["priority"] = json!(priority);
+        spec
+    } else {
+        spec_for(
+            task["kind"].as_str().ok_or(INVALID)?,
+            &input.title,
+            &input.description,
+            priority,
+            task["budget_cents"].as_i64().unwrap_or(300) as i32,
+        )?
+    };
+    sqlx::query("UPDATE tasks SET title=$2, description=$3, priority=$4, spec=$5, revision=$6, nonce=$7, review_cycle=0, artifact=NULL, qa_hash=NULL, branch=NULL, base_sha=NULL, head_sha=NULL, triage_submitted_at=NULL WHERE id=$1")
         .bind(id).bind(input.title.trim()).bind(input.description.trim()).bind(priority).bind(&spec).bind(revision).bind(Uuid::new_v4())
         .execute(&mut *tx).await?;
     save_revision(&mut tx, id, revision, actor.id, &spec).await?;
@@ -534,7 +751,7 @@ async fn edit(
         id,
         Some(actor.id),
         previous,
-        "BACKLOG",
+        if review { "DRAFT" } else { "BACKLOG" },
         "Nova revisão exige confirmação",
         json!({}),
     )
@@ -648,7 +865,8 @@ async fn retry(
     if !approved {
         return Err(CONFLICT);
     }
-    sqlx::query("UPDATE tasks SET review_cycle=0, artifact=NULL, qa_hash=NULL WHERE id=$1")
+    sqlx::query("UPDATE tasks SET review_cycle=0, artifact=NULL, qa_hash=NULL,
+        publication_attempt=publication_attempt+CASE WHEN kind='generated_app' AND mode='real' THEN 1 ELSE 0 END WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -798,6 +1016,59 @@ async fn admin_workers(
 }
 
 #[derive(Deserialize)]
+struct LogFilters {
+    profile: Option<String>,
+    task_id: Option<Uuid>,
+}
+
+async fn agent_logs(
+    Extension(pool): Extension<PgPool>,
+    Extension(actor): Extension<Actor>,
+    Query(filters): Query<LogFilters>,
+) -> Result<Json<Value>, HubError> {
+    if !actor.is_admin {
+        return Err(FORBIDDEN);
+    }
+    if filters
+        .profile
+        .as_deref()
+        .is_some_and(|profile| !["dev", "qa", "ci", "merge"].contains(&profile))
+    {
+        return Err(INVALID);
+    }
+    let logs: Vec<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(l) || jsonb_build_object('task_code',t.code)
+         FROM agent_operational_logs l JOIN tasks t ON t.id=l.task_id
+         WHERE l.created_at >= now() - interval '7 days' AND ($1::text IS NULL OR l.profile=$1)
+           AND ($2::uuid IS NULL OR l.task_id=$2)
+         ORDER BY l.created_at DESC,l.id DESC LIMIT 120",
+    )
+    .bind(filters.profile)
+    .bind(filters.task_id)
+    .fetch_all(&pool)
+    .await?;
+    Ok(Json(json!({"logs":logs})))
+}
+
+pub async fn prune_agent_logs(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    sqlx::query("DELETE FROM agent_operational_logs WHERE created_at < now() - interval '7 days'")
+        .execute(pool)
+        .await
+        .map(|result| result.rows_affected())
+}
+
+pub async fn maintain_agent_logs(pool: PgPool) {
+    let mut interval = tokio::time::interval(Duration::from_secs(3600));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        if let Err(error) = prune_agent_logs(&pool).await {
+            tracing::warn!(code=?error.as_database_error().and_then(sqlx::error::DatabaseError::code), "A limpeza de logs será repetida na próxima hora");
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AdminInput {
     paused: bool,
@@ -870,8 +1141,10 @@ struct Claimed {
 enum Step {
     Complete(Value),
     Poll(Value),
+    Republish(Value),
     Rework(&'static str, Value),
     Blocked(&'static str),
+    Rejected(&'static str, Value),
     Failed(&'static str),
     GatewayRejected { blocked: bool, result: Value },
     Transient,
@@ -974,7 +1247,7 @@ async fn claim(pool: &PgPool, profile: &str, worker: &str) -> Result<Option<Clai
              WHEN 'qa' THEN t.status IN ('QA_QUEUED','QA_REVIEW')
              WHEN 'ci' THEN t.status IN ('PR_OPEN','CI_RUNNING')
              WHEN 'merge' THEN t.status='MERGING' OR (t.status='MERGE_READY' AND (
-                t.mode='mock' OR ($2 AND t.risk='low') OR EXISTS(
+                t.mode='mock' OR (t.risk='low' AND ($2 OR ($3 AND t.kind='generated_app'))) OR EXISTS(
                     SELECT 1 FROM task_approvals a JOIN users u ON u.id=a.actor_id AND u.active AND u.role='admin'
                     WHERE a.task_id=t.id AND a.revision=t.revision AND a.qa_hash=t.qa_hash AND a.head_sha=t.head_sha
                 )
@@ -984,7 +1257,7 @@ async fn claim(pool: &PgPool, profile: &str, worker: &str) -> Result<Option<Clai
                    + EXTRACT(EPOCH FROM (now()-j.available_at))/300 DESC,
                   j.available_at,j.task_id
          FOR UPDATE OF t,j SKIP LOCKED LIMIT 1",
-    ).bind(profile).bind(auto_merge).fetch_optional(&mut *tx).await?;
+    ).bind(profile).bind(auto_merge).bind(enabled("AUTO_MERGE_GENERATED_APPS")).fetch_optional(&mut *tx).await?;
     let Some(row) = next else {
         return Ok(None);
     };
@@ -1001,6 +1274,7 @@ async fn claim(pool: &PgPool, profile: &str, worker: &str) -> Result<Option<Clai
     } else if attempts > 4 {
         Some("Tentativas esgotadas após perda de comunicação com o worker")
     } else if matches!(profile, "dev" | "qa")
+        && !(task["kind"] == generated::KIND && profile == "qa")
         && is_real("LLM_MODE")
         && !reserve(&mut tx, id, revision, profile, fence, &task).await?
     {
@@ -1033,10 +1307,7 @@ async fn claim(pool: &PgPool, profile: &str, worker: &str) -> Result<Option<Clai
 
     match (profile, current) {
         ("dev", "READY") => {
-            let branch = format!(
-                "agents/{}/{id}-r{revision}",
-                task["area"].as_str().ok_or(INVALID)?
-            );
+            let branch = task_branch(&task).ok_or(INVALID)?;
             sqlx::query("UPDATE tasks SET branch=$2 WHERE id=$1")
                 .bind(id)
                 .bind(branch)
@@ -1157,15 +1428,42 @@ fn canonical_artifact(kind: &str, broken: bool) -> Option<Value> {
 }
 
 pub(crate) fn valid_artifact(kind: &str, artifact: &Value) -> bool {
-    canonical_artifact(kind, false).is_some_and(|expected| expected == *artifact)
+    if kind == generated::KIND {
+        generated::valid_artifact(artifact)
+    } else {
+        canonical_artifact(kind, false).is_some_and(|expected| expected == *artifact)
+    }
 }
 
 fn simulation_delay() -> Duration {
     Duration::from_millis(env_limit("HUB_MOCK_STEP_MS", 800, 30000) as u64)
 }
 
+pub(crate) fn task_branch(task: &Value) -> Option<String> {
+    let area = task["area"].as_str()?;
+    let id = Uuid::parse_str(task["id"].as_str()?).ok()?;
+    let revision = task["revision"].as_u64()?;
+    let mut branch = format!("agents/{area}/{id}-r{revision}");
+    if task["kind"] == generated::KIND
+        && let Some(cycle) = task["review_cycle"].as_u64().filter(|cycle| *cycle > 0)
+    {
+        branch.push_str(&format!("-c{cycle}"));
+    }
+    if task["kind"] == generated::KIND
+        && let Some(attempt) = task["publication_attempt"]
+            .as_u64()
+            .filter(|attempt| *attempt > 0)
+    {
+        branch.push_str(&format!("-p{attempt}"));
+    }
+    Some(branch)
+}
+
 async fn execute(pool: &PgPool, claim: &Claimed) -> Step {
     let kind = claim.task["kind"].as_str().unwrap_or("");
+    if kind == generated::KIND && matches!(claim.profile.as_str(), "dev" | "qa") {
+        return execute_generated(pool, claim).await;
+    }
     if !is_real("LLM_MODE") && claim.task["mode"] == "mock" {
         tokio::time::sleep(simulation_delay()).await;
     }
@@ -1251,6 +1549,10 @@ async fn execute(pool: &PgPool, claim: &Claimed) -> Step {
                         Some("pending") => Step::Poll(result),
                         Some("passed") if claim.profile == "ci" => Step::Complete(result),
                         Some("merged") if claim.profile == "merge" => Step::Complete(result),
+                        Some("rework") if claim.profile == "ci" && kind == generated::KIND => {
+                            Step::Rework("CI do PR solicitou correções", result)
+                        }
+                        Some("rebase") if kind == generated::KIND => Step::Republish(result),
                         Some("failed" | "blocked") => Step::GatewayRejected {
                             blocked: result["state"] == "blocked",
                             result,
@@ -1278,6 +1580,76 @@ async fn execute(pool: &PgPool, claim: &Claimed) -> Step {
             }))
         }
         _ => Step::Blocked("Perfil não reconhecido"),
+    }
+}
+
+async fn execute_generated(pool: &PgPool, claim: &Claimed) -> Step {
+    let area = claim.task["area"].as_str().unwrap_or_default();
+    let Ok(requester) = uuid(&claim.task, "requester_id") else {
+        return Step::Blocked("Solicitante inválido");
+    };
+    let Ok(branches) =
+        sqlx::query_scalar::<_, Vec<String>>("SELECT branches FROM users WHERE id=$1 AND active")
+            .bind(requester)
+            .fetch_one(pool)
+            .await
+    else {
+        return Step::Blocked("O solicitante está indisponível");
+    };
+    match claim.profile.as_str() {
+        "dev" => {
+            if !is_real("LLM_MODE") {
+                return Step::Blocked("Ative o modo OpenAI real para gerar o código");
+            }
+            let Ok(mirror) = mirror::pool() else {
+                return Step::Blocked("Configure a conexão de leitura com o espelho");
+            };
+            let schema = match mirror::schema(&mirror, area).await {
+                Ok(schema) => schema,
+                Err(mirror::MirrorError::Forbidden) => {
+                    return Step::Blocked("Não há dados do espelho autorizados para esta área");
+                }
+                Err(_) => return Step::Transient,
+            };
+            let Ok(review) = crate::llm::generate_app(claim.task.clone(), schema).await else {
+                return Step::Transient;
+            };
+            let mut evidence = json!({"usage":review["usage"],"actual_micros":review["actual_micros"],"review":review_note(&review)});
+            if review["outcome"] == "blocked" {
+                return Step::Rejected(
+                    "Os requisitos não cabem nos dados ou componentes autorizados",
+                    evidence,
+                );
+            }
+            let artifact = match generated::artifact(&claim.task, review["app"].clone()) {
+                Ok(artifact) => artifact,
+                Err(reason) => return Step::Rework(reason, evidence),
+            };
+            if let Err(reason) = generated::check(&claim.task, &artifact, &branches).await {
+                return Step::Rework(reason, evidence);
+            }
+            evidence["artifact"] = artifact;
+            evidence["tests"] = json!([
+                {"name":"Compilar consultas com o escopo autorizado","success":true},
+                {"name":"Executar os SELECTs no espelho e conferir os dados de cada widget","success":true}
+            ]);
+            Step::Complete(evidence)
+        }
+        "qa" => {
+            let artifact = &claim.task["artifact"];
+            if let Err(reason) = generated::check(&claim.task, artifact, &branches).await {
+                return Step::Rework(reason, json!({}));
+            }
+            Step::Complete(json!({
+                "patch_hash":artifact["sha256"],
+                "tests":[
+                    {"name":"Confere a identidade da revisão e do código gerado","success":true},
+                    {"name":"Reexecuta as consultas com o acesso do solicitante","success":true},
+                    {"name":"Verifica dados e categorias exigidos pelos componentes do portal","success":true}
+                ]
+            }))
+        }
+        _ => Step::Blocked("Perfil inválido para integração local"),
     }
 }
 
@@ -1352,11 +1724,12 @@ pub async fn authorize_gateway(pool: &PgPool, task: &Value, profile: &str) -> bo
             AND (u.role='admin' OR (u.role='keyuser' AND u.area=t.area))
             AND t.mode='real' AND t.qa_hash=t.artifact->>'sha256'
             AND (($3='ci' AND t.status='CI_RUNNING') OR ($3='merge' AND t.status='MERGING'
-                AND (($5 AND t.risk='low') OR EXISTS(
+                AND ((t.risk='low' AND ($5 OR ($6 AND t.kind='generated_app'))) OR EXISTS(
                     SELECT 1 FROM task_approvals a JOIN users approver ON approver.id=a.actor_id AND approver.active AND approver.role='admin'
                     WHERE a.task_id=t.id AND a.revision=t.revision AND a.qa_hash=t.qa_hash AND a.head_sha=t.head_sha
                 )))))",
     ).bind(id).bind(rev(task)).bind(profile).bind(fence).bind(enabled("AUTO_MERGE_LOW_RISK"))
+    .bind(enabled("AUTO_MERGE_GENERATED_APPS"))
     .fetch_one(pool).await.unwrap_or(false)
 }
 
@@ -1383,7 +1756,10 @@ async fn consume_usage(
     claim: &Claimed,
     result: &Value,
 ) -> Result<(), HubError> {
-    if !is_real("LLM_MODE") || !matches!(claim.profile.as_str(), "dev" | "qa") {
+    if !is_real("LLM_MODE")
+        || !matches!(claim.profile.as_str(), "dev" | "qa")
+        || (claim.task["kind"] == generated::KIND && claim.profile == "qa")
+    {
         return Ok(());
     }
     let cents = result["actual_micros"]
@@ -1482,17 +1858,30 @@ async fn finish(pool: &PgPool, claim: &Claimed, step: Step) -> Result<(), HubErr
                         .bind(result["patch_hash"].as_str())
                         .execute(&mut *tx)
                         .await?;
-                    transition(
-                        &mut tx,
-                        id,
-                        None,
-                        current,
-                        "PR_OPEN",
-                        "QA aprovou os critérios e o hash",
-                        result,
-                    )
-                    .await?;
-                    enqueue(&mut tx, id, claim.revision, "ci").await?;
+                    if task["kind"] == generated::KIND && task["mode"] == "local" {
+                        transition(
+                            &mut tx,
+                            id,
+                            None,
+                            current,
+                            "DONE",
+                            "Checks aprovados e extensão publicada no portal",
+                            result,
+                        )
+                        .await?;
+                    } else {
+                        transition(
+                            &mut tx,
+                            id,
+                            None,
+                            current,
+                            "PR_OPEN",
+                            "QA aprovou os critérios e o hash",
+                            result,
+                        )
+                        .await?;
+                        enqueue(&mut tx, id, claim.revision, "ci").await?;
+                    }
                 }
                 "ci" => {
                     if result["head_sha"].as_str().is_none()
@@ -1525,6 +1914,26 @@ async fn finish(pool: &PgPool, claim: &Claimed, step: Step) -> Result<(), HubErr
                 _ => return Err(INVALID),
             }
         }
+        Step::Republish(result) => {
+            close_job(&mut tx, claim, &result, None, false).await?;
+            let mut next = task.clone();
+            next["publication_attempt"] =
+                json!(task["publication_attempt"].as_i64().unwrap_or(0) + 1);
+            let branch = task_branch(&next).ok_or(INVALID)?;
+            sqlx::query("UPDATE tasks SET branch=$2,publication_attempt=publication_attempt+1,base_sha=NULL,head_sha=NULL,pr_number=NULL,pr_url=NULL WHERE id=$1")
+                .bind(id).bind(branch).execute(&mut *tx).await?;
+            transition(
+                &mut tx,
+                id,
+                None,
+                current,
+                "PR_OPEN",
+                "Main atualizada, publicação refeita com o mesmo artefato aprovado",
+                result["details"].clone(),
+            )
+            .await?;
+            enqueue(&mut tx, id, claim.revision, "ci").await?;
+        }
         Step::Poll(result) => {
             github_metadata(&mut tx, id, &result).await?;
             let interval = env_limit("GITHUB_POLL_INTERVAL_SECONDS", 15, 300);
@@ -1545,6 +1954,10 @@ async fn finish(pool: &PgPool, claim: &Claimed, step: Step) -> Result<(), HubErr
             .await?;
             let rework: i32 = sqlx::query_scalar("UPDATE tasks SET review_cycle=review_cycle+1,qa_hash=NULL WHERE id=$1 RETURNING review_cycle")
                 .bind(id).fetch_one(&mut *tx).await?;
+            if claim.profile == "ci" && task["kind"] == generated::KIND {
+                sqlx::query("UPDATE tasks SET artifact=NULL,base_sha=NULL,head_sha=NULL,pr_number=NULL,pr_url=NULL WHERE id=$1")
+                    .bind(id).execute(&mut *tx).await?;
+            }
             if rework <= env_limit("MAX_REVIEW_CYCLES", 2, 5) {
                 transition(
                     &mut tx,
@@ -1577,6 +1990,11 @@ async fn finish(pool: &PgPool, claim: &Claimed, step: Step) -> Result<(), HubErr
         Step::Failed(reason) => {
             close_job(&mut tx, claim, &json!({"error":reason}), None, false).await?;
             transition(&mut tx, id, None, current, "FAILED", reason, json!({})).await?;
+        }
+        Step::Rejected(reason, details) => {
+            consume_usage(&mut tx, claim, &details).await?;
+            close_job(&mut tx, claim, &details, None, false).await?;
+            transition(&mut tx, id, None, current, "BLOCKED", reason, details).await?;
         }
         Step::GatewayRejected { blocked, result } => {
             github_metadata(&mut tx, id, &result).await?;
@@ -1751,6 +2169,9 @@ mod tests {
 
         let stale_dev = opened(&pool, "dev", "dev-a", first).await;
         let dev_b = opened(&pool, "dev", "dev-b", second).await;
+        let running = request_task(&pool, &commercial, first).await.unwrap();
+        assert_eq!(running["activity"]["active"], true);
+        assert_eq!(running["activity"]["worker_id"], "dev-a");
         assert!(claim(&pool, "dev", "dev-extra").await.unwrap().is_none());
         sqlx::query(
             "UPDATE jobs SET lease_until=now()-interval '1 second' WHERE task_id=$1 AND kind='dev'",
@@ -1813,6 +2234,8 @@ mod tests {
             .unwrap();
         let task = request_task(&pool, &commercial, first).await.unwrap();
         assert_eq!(status(&task), "DONE");
+        assert_eq!(task["activity"]["active"], false);
+        assert_eq!(task["activity"]["profile"], "merge");
         assert!(task["merged_sha"].as_str().unwrap().starts_with("mock-"));
         let third = opened(&pool, "dev", "dev-a", queued).await;
         let actor = Extension(commercial);
@@ -1832,6 +2255,95 @@ mod tests {
         assert_eq!(
             status(&request_task(&pool, &actor.0, queued).await.unwrap()),
             "CANCELLED"
+        );
+
+        let interrupted: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM agent_operational_logs WHERE task_id=$1 AND event='interrupted'",
+        )
+        .bind(first)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(interrupted, 1);
+        let runs_before: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO agent_operational_logs(task_id,revision,profile,worker_id,event,created_at)
+            VALUES($1,1,'dev','test','started',now()-interval '8 days')").bind(first).execute(&pool).await.unwrap();
+        assert_eq!(prune_agent_logs(&pool).await.unwrap(), 1);
+        let runs_after: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(runs_before, runs_after);
+
+        let generated_id = ready(&pool, &actor.0, "invoice_dashboard").await;
+        let generated_path = generated::artifact_path("comercial", generated_id);
+        sqlx::query("UPDATE tasks SET kind='generated_app',mode='real',spec=jsonb_build_object('allowed_paths',$2::jsonb) WHERE id=$1")
+            .bind(generated_id).bind(json!([generated_path])).execute(&pool).await.unwrap();
+        let dev = opened(&pool, "dev", "dev-a", generated_id).await;
+        let implementation = generated::artifact(&dev.task,json!({
+            "title":"Contagem","default_days":30,"refresh_seconds":30,
+            "widgets":[{"kind":"metric","title":"Notas","dataset":"notes","category":"","value":"quantity","format":"number"}],
+            "datasets":[{"id":"notes","query":{"table":"invoices","dimensions":[],
+                "measures":[{"operation":"count","column":null,"alias":"quantity"}],"filters":[],"order_by":[]}}]
+        })).unwrap();
+        finish(
+            &pool,
+            &dev,
+            Step::Complete(json!({"artifact":implementation,"tests":[]})),
+        )
+        .await
+        .unwrap();
+        let qa = opened(&pool, "qa", "qa-a", generated_id).await;
+        finish(
+            &pool,
+            &qa,
+            Step::Complete(json!({"patch_hash":implementation["sha256"]})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            status(&request_task(&pool, &actor.0, generated_id).await.unwrap()),
+            "PR_OPEN"
+        );
+        let ci = opened(&pool, "ci", "ci-a", generated_id).await;
+        finish(
+            &pool,
+            &ci,
+            Step::Republish(json!({"details":{"previous_pr":7}})),
+        )
+        .await
+        .unwrap();
+        let ci = opened(&pool, "ci", "ci-a", generated_id).await;
+        assert!(ci.task["branch"].as_str().unwrap().ends_with("-p1"));
+        assert_eq!(ci.task["qa_hash"], implementation["sha256"]);
+        let head = "2222222222222222222222222222222222222222";
+        finish(&pool,&ci,Step::Complete(json!({"head_sha":head,"base_sha":"1111111111111111111111111111111111111111","pr_number":8}))).await.unwrap();
+        assert_eq!(
+            status(&request_task(&pool, &actor.0, generated_id).await.unwrap()),
+            "MERGE_READY"
+        );
+        let admin = test_actor(&pool, "ti").await;
+        sqlx::query("UPDATE users SET role='admin' WHERE id=$1")
+            .bind(admin.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO task_approvals(task_id,revision,qa_hash,head_sha,actor_id,reason) VALUES($1,1,$2,$3,$4,'Contrato de integração')")
+            .bind(generated_id).bind(implementation["sha256"].as_str()).bind(head).bind(admin.id).execute(&pool).await.unwrap();
+        let merge = opened(&pool, "merge", "merge-a", generated_id).await;
+        finish(
+            &pool,
+            &merge,
+            Step::Complete(json!({"merged_sha":"3333333333333333333333333333333333333333"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            status(&request_task(&pool, &actor.0, generated_id).await.unwrap()),
+            "DONE"
         );
 
         let area_limit_micros = i64::from(env_money("MAX_AREA_DAILY_COST_USD", 300)) * 10_000;

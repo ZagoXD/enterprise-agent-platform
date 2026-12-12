@@ -1,10 +1,12 @@
 mod auth;
 mod chat;
 mod files;
+mod generated;
 mod github;
 mod hub;
 mod knowledge;
 mod llm;
+mod mirror;
 
 use axum::{
     Json, Router,
@@ -79,6 +81,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(config("RUST_LOG", "info"))
         .init();
     let process = env::args().nth(1).unwrap_or_else(|| "serve".into());
+    if matches!(
+        process.as_str(),
+        "verify-extensions" | "verify-extensions-data"
+    ) {
+        let root = env::args()
+            .nth(2)
+            .unwrap_or_else(|| config("GENERATED_EXTENSIONS_DIR", "/app/extensions"));
+        generated::verify_directory(root.as_ref(), process == "verify-extensions-data").await?;
+        return Ok(());
+    }
     let app = App {
         db: PgPoolOptions::new()
             .max_connections(12)
@@ -155,6 +167,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "serve" => {
             auth::seed(&app).await?;
             knowledge::seed(&app).await?;
+            tokio::spawn(hub::maintain_agent_logs(app.db.clone()));
             let secured = Router::new()
                 .route("/api/me", get(auth::me))
                 .route("/api/logout", post(auth::logout))
@@ -162,6 +175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .merge(chat::routes())
                 .merge(knowledge::routes())
                 .merge(files::routes())
+                .merge(generated::routes())
                 .merge(hub::routes())
                 .layer(axum::Extension(app.db.clone()))
                 .route_layer(middleware::from_fn_with_state(app.clone(), auth::require));

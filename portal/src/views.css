@@ -71,6 +71,11 @@
 .task-card-top, .task-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 4px; color: #61708b; font-size: .68rem; }
 .task-card-top span { color: #6b50bd; font-weight: 850; }
 .task-card-foot small { font-size: .63rem; }
+.execution-status { display: grid; gap: 4px; padding: 7px 8px; border-radius: 7px; background: #f2f4f8; color: #42526e; font-size: .72rem; }
+.execution-status > span { display: flex; align-items: center; gap: 6px; font-weight: 700; }
+.execution-status small { line-height: 1.4; }
+.execution-active { background: #eaf7f2; color: #176450; }
+.admin-nav { flex-shrink: 0; }
 .blocked-reason { color: #a12d47; font-size: .72rem; overflow-wrap: anywhere; }
 .detail-grid { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(245px, 1fr); gap: 14px; align-items: start; }
 .spec { display: grid; gap: 10px; color: #4c566b; font-size: .83rem; }
@@ -183,3 +188,16 @@
   .message > .bot-avatar { width: 25px; height: 25px; }
   .bot-avatar svg { width: 14px; }
 }
+.invoice-status-chart { display: flex; flex-wrap: wrap; align-items: center; gap: 24px; margin-block: 16px; }
+.invoice-pie { inline-size: min(180px, 100%); aspect-ratio: 1; border-radius: 50%; }
+.invoice-status-chart dl { margin: 0; min-inline-size: 144px; }
+.invoice-status-chart dl > div { display: flex; justify-content: space-between; gap: 14px; padding-block: 6px; }
+.invoice-status-chart dt { display: flex; align-items: center; gap: 8px; }
+.invoice-status-chart dd { margin: 0; font-weight: 700; font-variant-numeric: tabular-nums; }
+.invoice-status-dot { inline-size: .7rem; block-size: .7rem; flex: none; border-radius: 50%; }
+.invoice-status-dot.issued { background: #2f61b8; }
+.invoice-status-dot.cancelled { background: #e8a04e; }
+.generated-widgets { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 13px; }
+.generated-widget { grid-column: 1 / -1; }
+.generated-bars { list-style: none; }
+.generated-bars .chart-row { grid-template-columns: minmax(75px, 1fr) minmax(40px, 3fr) minmax(75px, 1fr); }

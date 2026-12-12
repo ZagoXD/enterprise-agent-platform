@@ -3,24 +3,26 @@ import { type FormEvent } from 'react'
 import { number } from '../model'
 import type { Branch, Filters, Paging } from './erp'
 
-export function FilterBar({ initial, branches, apply, actions }: {
-  initial: Filters; branches: Branch[]; apply: (filters: Filters) => void; actions?: React.ReactNode
+export function FilterBar({ initial, branches, apply, actions, showDates = true }: {
+  initial: Filters; branches: Branch[]; apply: (filters: Filters) => void; actions?: React.ReactNode; showDates?: boolean
 }) {
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
     apply({
       branch_id: String(form.get('branch_id')),
-      date_from: String(form.get('date_from')),
-      date_to: String(form.get('date_to')),
+      date_from: showDates ? String(form.get('date_from')) : initial.date_from,
+      date_to: showDates ? String(form.get('date_to')) : initial.date_to,
     })
   }
   return <form className="panel filterbar" onSubmit={submit}>
     <label>Filial<select name="branch_id" defaultValue={initial.branch_id} required>
       {branches.map((branch) => <option value={branch.id} key={branch.id}>{branch.name}</option>)}
     </select></label>
-    <label>De<input name="date_from" type="date" defaultValue={initial.date_from} required /></label>
-    <label>Até<input name="date_to" type="date" defaultValue={initial.date_to} required /></label>
+    {showDates && <>
+      <label>De<input name="date_from" type="date" defaultValue={initial.date_from} required /></label>
+      <label>Até<input name="date_to" type="date" defaultValue={initial.date_to} required /></label>
+    </>}
     <button className="button" type="submit"><Filter size={16} />Aplicar filtros</button>
     {actions && <div className="filter-actions">{actions}</div>}
   </form>

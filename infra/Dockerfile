@@ -29,4 +29,5 @@ ENTRYPOINT ["enterprise-portal"]
 
 FROM core AS portal
 COPY --from=web /src/dist /app/portal/dist
+COPY portal/extensions/ /app/extensions/
 CMD ["serve"]

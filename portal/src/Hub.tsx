@@ -5,7 +5,7 @@ import {
 } from 'lucide-react'
 import { download, query } from './api'
 import { areaNames, areas } from './areas'
-import type { Task, TaskDetails, TaskList } from './hubModel'
+import { workerLabel, type Task, type TaskDetails, type TaskList } from './hubModel'
 import { dateTime, dollars, externalUrl, priorityLabel, stages, statusLabel, statusTone } from './model'
 import { ArrowLink, Badge, DataTable, Empty, ErrorBox, Loading, PageHead, SectionHead, Stat, Success, useQuery } from './shared'
 import { canDevelop, isAdmin, useWorkspace } from './workspace'
@@ -20,8 +20,8 @@ type Filters = {
   max_cost?: string
 }
 
-function Stage({ status }: { status: string }) {
-  return <Badge tone={statusTone(status)}>{statusLabel[status] ?? status}</Badge>
+function Stage({ status, local = false }: { status: string; local?: boolean }) {
+  return <Badge tone={statusTone(status)}>{local && status === 'DONE' ? 'Publicada' : statusLabel[status] ?? status}</Badge>
 }
 
 function Cost({ task }: { task: Task }) {
@@ -29,11 +29,45 @@ function Cost({ task }: { task: Task }) {
   return task.spent_cents == null ? <span>Apuração pendente</span> : <span>{dollars(task.spent_cents)}</span>
 }
 
+function isInTriage(task: Task) {
+  return task.kind === 'design_review' && task.status === 'BACKLOG' && Boolean(task.triage_submitted_at)
+}
+
+const taskActivityLabels: Record<string, string> = {
+  READY: 'Aguardando um Dev', PLANNING: 'Planejando a execução', DEVELOPING: 'Desenvolvimento em execução',
+  QA_QUEUED: 'Aguardando QA', QA_REVIEW: 'Revisão em execução', CHANGES_REQUESTED: 'Ajustes solicitados pelo QA',
+  PR_OPEN: 'Preparando pull request', CI_RUNNING: 'Acompanhando checks', MERGE_READY: 'Aguardando integração',
+  MERGING: 'Confirmando integração',
+}
+const waitingForWorkerLabels: Record<string, string> = {
+  PLANNING: 'Aguardando retomada do planejamento', DEVELOPING: 'Aguardando retomada do Dev',
+  QA_REVIEW: 'Aguardando retomada do QA', CI_RUNNING: 'Aguardando próxima verificação',
+  MERGING: 'Aguardando reconciliação do merge',
+}
+
+function ExecutionStatus({ task }: { task: Task }) {
+  if (isInTriage(task)) {
+    return <div className="execution-status"><span>Aguardando triagem da TI</span></div>
+  }
+  const activity = task.activity
+  const active = activity?.active ?? false
+  const state = active ? taskActivityLabels[task.status] ?? 'Em execução' :
+    waitingForWorkerLabels[task.status] ?? taskActivityLabels[task.status]
+  if (!state && !activity) return null
+  return <div className={'execution-status' + (active ? ' execution-active' : '')}>
+    {state && <span><span className={'stage-dot ' + (active ? 'stage-green' : 'stage-slate')} />{state}</span>}
+    {activity && <small><strong>{active ? workerLabel(activity.profile, activity.worker_id) + ' assumiu' : 'Último: ' + workerLabel(activity.profile, activity.worker_id)}</strong>
+      {' · '}<time dateTime={activity.started_at}>{dateTime(activity.started_at)}</time></small>}
+  </div>
+}
+
 function TaskCard({ task }: { task: Task }) {
   return <a className="task-card" href={'#/hub/' + task.id}>
     <div className="task-card-top"><span>{task.code}</span><ArrowUpRight size={15} /></div>
     <strong>{task.title}</strong>
-    <div className="badges"><Badge tone="purple">{areaNames[task.area] ?? task.area}</Badge><Badge>{priorityLabel[task.priority] ?? task.priority}</Badge></div>
+    <ExecutionStatus task={task} />
+    <div className="badges"><Badge tone="purple">{areaNames[task.area] ?? task.area}</Badge><Badge>{priorityLabel[task.priority] ?? task.priority}</Badge>
+      {task.kind === 'generated_app' && <Badge>{task.mode === 'real' ? 'GitHub' : 'Publicação local'}</Badge>}</div>
     {task.blocked_reason && <p className="blocked-reason">{task.blocked_reason}</p>}
     <div className="task-card-foot"><span>{dateTime(task.updated_at)}</span><Cost task={task} /></div>
   </a>
@@ -104,7 +138,8 @@ export function Hub() {
 
   return <>
     <PageHead title="Development Hub" description="Do rascunho à integração, acompanhe a fila e as evidências de cada entrega."
-      actions={<>{isAdmin(session.role) && <a className="button" href="#/workers"><Radio size={16} />Workers</a>}
+      actions={<>{isAdmin(session.role) && <><a className="button" href="#/workers"><Radio size={16} />Workers</a>
+        <a className="button" href="#/agent-logs"><ClipboardList size={16} />Logs dos agentes</a></>}
         {canDevelop(session.role) && <button className="button primary" onClick={() => setCreating(!creating)}><Plus size={18} />Nova tarefa</button>}</>} />
     {creating && <CreateTask onClose={() => setCreating(false)} />}
     <div className="stat-grid">
@@ -138,7 +173,7 @@ export function Hub() {
         {rows.length === 0 && <div className="board-empty"><p>Nenhuma tarefa nos filtros atuais.</p>{canDevelop(session.role) && <ArrowLink href="#/chat">Discutir uma solicitação</ArrowLink>}</div>}
         <div className="kanban" aria-label="Quadro de tarefas">
           {stages.map((stage) => {
-            const items = byStage(stage.statuses)
+            const items = byStage(stage.statuses).filter((task) => (stage.id === 'triage') === isInTriage(task))
             return <section className="kanban-column" key={stage.id} aria-label={stage.title}>
               <div className="kanban-title"><span className={'stage-dot stage-' + stage.tone} /><h3>{stage.title}</h3><Badge>{items.length}</Badge></div>
               {items.map((task) => <TaskCard task={task} key={task.id} />)}
@@ -150,7 +185,7 @@ export function Hub() {
       {tasks.data && layout === 'list' && <section className="panel content-panel">
         {rows.length === 0 ? <Empty title="Nenhuma tarefa encontrada" icon={ClipboardList} /> :
           <DataTable columns={['Tarefa', 'Área', 'Etapa', 'Prioridade', 'Última atividade', 'Custo']} rows={rows.map((task) => [
-            <ArrowLink href={'#/hub/' + task.id}>{task.code} · {task.title}</ArrowLink>, areaNames[task.area] ?? task.area, <Stage status={task.status} />,
+            <ArrowLink href={'#/hub/' + task.id}>{task.code} · {task.title}</ArrowLink>, areaNames[task.area] ?? task.area, <div><Stage status={task.status} local={task.mode === 'local'} /><ExecutionStatus task={task} /></div>,
             priorityLabel[task.priority] ?? task.priority, dateTime(task.updated_at), <Cost task={task} />,
           ])} />}
       </section>}
@@ -161,7 +196,7 @@ export function Hub() {
 function Spec({ task }: { task: Task }) {
   const labels: Record<string, string> = {
     objective: 'Objetivo', scope: 'Escopo', out_of_scope: 'Fora do escopo', data_sources: 'Fontes',
-    acceptance_criteria: 'Critérios de aceite', allowed_paths: 'Arquivos autorizados', dependencies: 'Dependências',
+    acceptance_criteria: 'Critérios de aceite', allowed_paths: 'Arquivos autorizados', dependencies: 'Dependências e pendências',
   }
   return <div className="spec">{Object.entries(labels).map(([key, label]) => {
     const value = task.spec?.[key]
@@ -212,11 +247,16 @@ export function TaskDetail({ id }: { id: string }) {
   if (detail.error !== undefined) return <><ArrowLink href="#/hub">Development Hub</ArrowLink><ErrorBox error={detail.error} retry={detail.reload} /></>
   if (!task || !detail.data) return <Loading label="Abrindo tarefa…" />
 
+  const generated = task.kind === 'generated_app'
+  const generatedLocal = generated && task.mode === 'local'
   const mayEdit = canDevelop(session.role) && (task.requester_id === session.id || isAdmin(session.role))
-  const editable = mayEdit && ['DRAFT', 'BACKLOG', 'READY', 'BLOCKED'].includes(task.status)
-  const canSubmit = mayEdit && ['DRAFT', 'BACKLOG'].includes(task.status) && task.nonce
+  const editable = !generated && mayEdit && ['DRAFT', 'BACKLOG', 'READY', 'BLOCKED'].includes(task.status)
+  const reviewOnly = task.spec?.review_only === true
+  const awaitingTriage = isInTriage(task)
+  const canPublishProposal = mayEdit && reviewOnly && !awaitingTriage && ['DRAFT', 'BACKLOG'].includes(task.status)
+  const canSubmit = !generated && !reviewOnly && mayEdit && ['DRAFT', 'BACKLOG'].includes(task.status) && task.nonce
   const stopped = ['DONE', 'FAILED', 'CANCELLED'].includes(task.status)
-  const prUrl = task.mode === 'mock' ? undefined : externalUrl(task.pr_url)
+  const prUrl = task.mode === 'real' ? externalUrl(task.pr_url) : undefined
   const dialogLabels = { cancel: 'Cancelar tarefa', retry: 'Reprocessar tarefa', approve: 'Autorizar integração' }
 
   function edit(event: FormEvent<HTMLFormElement>) {
@@ -248,7 +288,13 @@ export function TaskDetail({ id }: { id: string }) {
   return <>
     <a className="link-button back-link" href="#/hub"><ArrowLeft size={16} />Development Hub</a>
     <PageHead title={task.title} description={task.code + ' · ' + (areaNames[task.area] ?? task.area) + ' · Revisão ' + task.revision}
-      actions={<><Stage status={task.status} />{task.mode === 'mock' && <Badge tone="amber">Mock</Badge>}</>} />
+      actions={<>
+        <Stage status={task.status} local={generatedLocal} />
+        {reviewOnly && ['DRAFT', 'BACKLOG'].includes(task.status) && <Badge tone="amber">{awaitingTriage ? 'Triagem da TI' : 'Para revisão'}</Badge>}
+        {generatedLocal && <Badge>Publicação local</Badge>}
+        {!generatedLocal && !reviewOnly && task.mode === 'mock' && <Badge tone="amber">Mock</Badge>}
+        {generated && task.status === 'DONE' && <a className="button primary" href={'#/app/' + id}>Abrir aplicação publicada<ArrowRight size={17} /></a>}
+      </>} />
     {task.blocked_reason && <div className="notice error" role="alert">{task.blocked_reason}</div>}
     {error !== undefined && <ErrorBox error={error} />}
     {notice && <Success>{notice}</Success>}
@@ -256,11 +302,18 @@ export function TaskDetail({ id }: { id: string }) {
       <div className="detail-primary">
         <section className="panel content-panel"><SectionHead title="Especificação" />
           <p className="preline">{task.description}</p><Spec task={task} />
+          {canPublishProposal && <div className="detail-block">
+            <p className="muted">Envie esta proposta para a TI avaliar o escopo e as dependências antes de iniciar o desenvolvimento.</p>
+            <button className="button primary" disabled={busy} onClick={() => void action(
+              () => api.json('/tasks/' + id + '/triage', 'POST', { revision: task.revision }), 'Proposta publicada para triagem da TI.',
+            )}><ArrowRight size={17} />Publicar para TI</button>
+          </div>}
           {canSubmit && <button className="button primary" disabled={busy} onClick={() => void action(
             () => api.json('/tasks/' + id + '/submit', 'POST', { revision: task.revision, nonce: task.nonce }), 'Tarefa aceita na fila.',
           )}><ArrowRight size={17} />Confirmar e colocar na fila</button>}
           {editable && <details className="detail-block">
             <summary>Editar requisitos</summary><form className="stacked-form" key={task.revision} onSubmit={edit}>
+              {awaitingTriage && <p className="muted">Salvar alterações devolve a proposta para rascunho. Depois, publique a nova revisão para TI.</p>}
               <label>Título<input name="title" defaultValue={task.title} required maxLength={140} /></label>
               <label>Descrição<textarea name="description" defaultValue={task.description} required maxLength={4000} rows={4} /></label>
               <label>Prioridade<select name="priority" defaultValue={task.priority}>{Object.entries(priorityLabel).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
@@ -273,7 +326,7 @@ export function TaskDetail({ id }: { id: string }) {
           {detail.data.events.length === 0 && <Empty title="Sem eventos da tarefa" icon={Timer} />}
           <ol className="timeline">{[...detail.data.events].reverse().map((entry) => <li key={entry.id}>
             <span className={'stage-dot stage-' + statusTone(entry.status)} />
-            <div className="timeline-info"><div className="inline-actions"><Stage status={entry.status} /><time dateTime={entry.created_at}>{dateTime(entry.created_at)}</time></div>
+              <div className="timeline-info"><div className="inline-actions"><Stage status={entry.status} local={generatedLocal} /><time dateTime={entry.created_at}>{dateTime(entry.created_at)}</time></div>
               <p>{entry.reason}</p>{entry.details != null && typeof entry.details === 'object' && Object.keys(entry.details).length > 0 &&
                 <details className="detail-block"><summary>Evidências e resultados</summary><pre className="event-code">{JSON.stringify(entry.details, null, 2)}</pre></details>}
             </div>
@@ -294,20 +347,25 @@ export function TaskDetail({ id }: { id: string }) {
       </div>
       <aside className="detail-aside">
         <section className="panel content-panel"><SectionHead title="Execução" />
+          <ExecutionStatus task={task} />
+          {isAdmin(session.role) && <ArrowLink href={'#/agent-logs/' + task.id}>Ver logs desta tarefa</ArrowLink>}
           <dl className="facts">
             <div><dt>Prioridade</dt><dd>{priorityLabel[task.priority] ?? task.priority}</dd></div>
             <div><dt>Risco</dt><dd>{task.risk === 'low' ? 'Baixo' : task.risk}</dd></div>
             <div><dt>Custo acumulado</dt><dd><Cost task={task} /></dd></div>
             <div><dt>Orçamento</dt><dd>{dollars(task.budget_cents)}</dd></div>
-            <CodeField label="Branch" value={task.branch} />
-            <CodeField label="SHA da base" value={task.base_sha} />
-            <CodeField label="SHA do patch" value={task.head_sha} />
-            <CodeField label="SHA da integração" value={task.merged_sha} />
-            <CodeField label={task.mode === 'mock' ? 'PR simulado' : 'Pull request'} value={task.pr_number} />
+            {!generatedLocal && <>
+              <CodeField label="Branch" value={task.branch} />
+              <CodeField label="SHA da base" value={task.base_sha} />
+              <CodeField label="SHA do patch" value={task.head_sha} />
+              <CodeField label="SHA da integração" value={task.merged_sha} />
+              <CodeField label={task.mode === 'mock' ? 'PR simulado' : 'Pull request'} value={task.pr_number} />
+            </>}
           </dl>
           {prUrl && <a className="link-button" href={prUrl} target="_blank" rel="noreferrer">Ver PR no GitHub <ArrowUpRight size={15} /></a>}
-          {task.status === 'DONE' && <div className="pull-note"><strong>Atualização local</strong><code>git pull --ff-only origin main</code>
-            <p>{task.mode === 'mock' ? 'Aplique o artefato da demo conforme o README e reconstrua o portal.' : 'Reconstrua o portal após atualizar o checkout.'}</p>
+          {task.status === 'DONE' && <div className="pull-note">
+            {generated ? <strong>Artefato da aplicação</strong> : <><strong>Atualização local</strong><code>git pull --ff-only origin main</code>
+              <p>{task.mode === 'mock' ? 'Aplique o artefato da demo conforme o README e reconstrua o portal.' : 'Reconstrua o portal após atualizar o checkout.'}</p></>}
             <button className="button compact" disabled={busy} onClick={() => void action(
               () => download(api, '/tasks/' + id + '/artifact', task.code + '-artefato.json'), 'Artefato baixado.',
             )}>Baixar artefato</button>
@@ -318,7 +376,7 @@ export function TaskDetail({ id }: { id: string }) {
           <div className="stacked-form">
             {mayEdit && !stopped && <button className="button danger" onClick={() => setDialog('cancel')}>Cancelar tarefa</button>}
             {isAdmin(session.role) && ['BLOCKED', 'FAILED'].includes(task.status) && <button className="button" onClick={() => setDialog('retry')}>Reprocessar</button>}
-            {isAdmin(session.role) && task.status === 'MERGE_READY' && <button className="button" onClick={() => setDialog('approve')}>Autorizar integração</button>}
+            {!generatedLocal && isAdmin(session.role) && task.status === 'MERGE_READY' && <button className="button" onClick={() => setDialog('approve')}>Autorizar integração</button>}
           </div>
           {dialog && <form className="stacked-form confirm-form" onSubmit={decide}><label>Justificativa<input name="reason" maxLength={500} required /></label>
             <button className="button primary" type="submit" disabled={busy}>{dialogLabels[dialog]}</button><button type="button" className="button" onClick={() => setDialog('')}>Voltar</button>
