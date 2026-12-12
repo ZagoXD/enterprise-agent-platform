@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+*.pem
+*.key
+planejamento-okubo-sandbox.md
+**/node_modules
+**/dist
+target
+**/test-results
+**/playwright-report
+workspaces
+storage

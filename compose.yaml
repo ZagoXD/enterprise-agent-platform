@@ -1,0 +1,143 @@
+name: enterprise-agent-platform
+x-core: &core
+  image: enterprise-agent-core:local
+  build:
+    context: .
+    dockerfile: infra/Dockerfile
+    target: core
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+x-db: &db
+  DATABASE_URL: ${DATABASE_URL}
+  MCP_SECRET: ${MCP_SECRET}
+  MCP_URL: ${MCP_URL}
+  REDIS_URL: ${REDIS_URL}
+  TZ: America/Sao_Paulo
+  LLM_MODE: ${LLM_MODE:-mock}
+  GITHUB_MODE: ${GITHUB_MODE:-mock}
+x-after-portal: &after-portal
+  portal:
+    condition: service_healthy
+x-agent: &agent
+  <<: *db
+  OPENAI_AGENTS_API_KEY: ${OPENAI_AGENTS_API_KEY:-}
+  OPENAI_DEV_MODEL: ${OPENAI_DEV_MODEL:-}
+  OPENAI_QA_MODEL: ${OPENAI_QA_MODEL:-}
+  DEV_REASONING_EFFORT: ${DEV_REASONING_EFFORT:-high}
+  QA_REASONING_EFFORT: ${QA_REASONING_EFFORT:-high}
+  DEV_WORKERS: ${DEV_WORKERS:-2}
+  QA_WORKERS: ${QA_WORKERS:-1}
+  MAX_ACTIVE_TASKS_PER_AREA: ${MAX_ACTIVE_TASKS_PER_AREA:-1}
+  MAX_TASK_COST_USD: ${MAX_TASK_COST_USD:-3.00}
+  MAX_DAILY_COST_USD: ${MAX_DAILY_COST_USD:-10.00}
+  MAX_MONTHLY_COST_USD: ${MAX_MONTHLY_COST_USD:-70.00}
+  MAX_REVIEW_CYCLES: ${MAX_REVIEW_CYCLES:-2}
+  HUB_MOCK_QA_FAIL_FIRST: ${HUB_MOCK_QA_FAIL_FIRST:-false}
+  HUB_MOCK_CI_FAIL: ${HUB_MOCK_CI_FAIL:-false}
+  HUB_MOCK_STEP_MS: ${HUB_MOCK_STEP_MS:-1200}
+x-github: &github
+  <<: *db
+  GITHUB_OWNER: ${GITHUB_OWNER:-}
+  GITHUB_REPO: ${GITHUB_REPO:-}
+  GITHUB_BASE_BRANCH: ${GITHUB_BASE_BRANCH:-main}
+  GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+  GITHUB_INSTALLATION_ID: ${GITHUB_INSTALLATION_ID:-}
+  GITHUB_PRIVATE_KEY_PATH: /run/secrets/github-app.pem
+  GITHUB_POLL_INTERVAL_SECONDS: ${GITHUB_POLL_INTERVAL_SECONDS:-15}
+  GITHUB_REQUIRED_CHECK: ${GITHUB_REQUIRED_CHECK:-verify}
+  AUTO_MERGE_LOW_RISK: ${AUTO_MERGE_LOW_RISK:-false}
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: local_demo
+      TZ: America/Sao_Paulo
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U postgres -d erp_mock_db"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 3s
+      timeout: 2s
+      retries: 30
+  mcp:
+    <<: *core
+    entrypoint: [enterprise-mcp]
+    healthcheck:
+      test: [CMD, curl, -fsS, http://localhost:8090/ready]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    environment:
+      MCP_BIND: 0.0.0.0:8090
+      ERP_DATABASE_URL: ${ERP_DATABASE_URL}
+      MCP_SECRET: ${MCP_SECRET}
+      TZ: America/Sao_Paulo
+    depends_on:
+      postgres:
+        condition: service_healthy
+  portal:
+    <<: *core
+    image: enterprise-agent-portal:local
+    build:
+      context: .
+      dockerfile: infra/Dockerfile
+      target: portal
+    environment:
+      <<: *db
+      APP_ENV: ${APP_ENV:-local}
+      APP_URL: ${APP_URL:-http://localhost:8080}
+      OPENAI_CHAT_API_KEY: ${OPENAI_CHAT_API_KEY:-}
+      OPENAI_CHAT_MODEL: ${OPENAI_CHAT_MODEL:-}
+      MAX_DAILY_COST_USD: ${MAX_DAILY_COST_USD:-10.00}
+      MAX_MONTHLY_COST_USD: ${MAX_MONTHLY_COST_USD:-70.00}
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    volumes:
+      - uploads:/data/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mcp:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, curl, -fsS, http://localhost:8080/ready]
+      interval: 3s
+      timeout: 3s
+      retries: 45
+  dev:
+    <<: *core
+    command: [worker, dev]
+    environment: *agent
+    depends_on: *after-portal
+  qa:
+    <<: *core
+    command: [worker, qa]
+    environment: *agent
+    depends_on: *after-portal
+  gateway:
+    <<: *core
+    command: [worker, ci]
+    environment:
+      <<: *github
+      HUB_MOCK_CI_FAIL: ${HUB_MOCK_CI_FAIL:-false}
+      HUB_MOCK_STEP_MS: ${HUB_MOCK_STEP_MS:-1200}
+    depends_on: *after-portal
+  merge:
+    <<: *core
+    command: [worker, merge]
+    environment: *github
+    depends_on: *after-portal
+volumes:
+  postgres-data:
+  uploads:

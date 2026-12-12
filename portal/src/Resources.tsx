@@ -1,0 +1,201 @@
+import { useCallback, useState, type FormEvent } from 'react'
+import { BookOpen, Brain, Download, File, FilePlus2, Pencil, Plus, Search, ShieldCheck, Trash2 } from 'lucide-react'
+import { download, query } from './api'
+import { areaNames } from './areas'
+import { Badge, DataTable, Empty, ErrorBox, Loading, PageHead, SectionHead, Success, useQuery } from './shared'
+import { canDevelop, useWorkspace } from './workspace'
+
+type Document = { id: string; title: string; area: string; body: string; version: number; tags: string[]; status: string }
+type Entry = { id: string; body: string; area: string; scope: string; status: string }
+type FileEntry = { id: string; name: string; size: number }
+
+function Markdown({ content }: { content: string }) {
+  return <div className="prose">{content.split(/\n\s*\n/).map((block, index) => {
+    const title = /^#{1,6}\s+(.+)$/.exec(block)
+    if (title) return <h3 key={index}>{title[1]}</h3>
+    const lines = block.split('\n')
+    if (lines.every((line) => /^[-*]\s+/.test(line))) {
+      return <ul key={index}>{lines.map((line, row) => <li key={row}>{line.slice(2).replace(/\*\*/g, '')}</li>)}</ul>
+    }
+    return <p key={index}>{block.replace(/\*\*/g, '')}</p>
+  })}</div>
+}
+
+export function Playbook() {
+  const { api, area } = useWorkspace()
+  const [search, setSearch] = useState('')
+  const [selected, setSelected] = useState('')
+  const load = useCallback(() => api.json<{ documents: Document[] }>('/playbook' + query({ area, q: search })), [api, area, search])
+  const book = useQuery(load)
+  const docs = book.data?.documents ?? []
+  const active = docs.find((doc) => doc.id === selected) ?? docs[0]
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setSearch(String(new FormData(event.currentTarget).get('q')).trim())
+  }
+
+  return <>
+    <PageHead title="Playbook" description="Encontre as orientações e critérios aprovados para sua área." />
+    <form className="panel filterbar" onSubmit={submit}>
+      <label className="grow">Buscar no playbook<input type="search" name="q" placeholder="Ex. contagem de notas fiscais" maxLength={120} /></label>
+      <button className="button primary" type="submit"><Search size={16} />Buscar</button>
+    </form>
+    {book.pending && <Loading label="Consultando playbook…" />}
+    {book.error !== undefined && <ErrorBox error={book.error} retry={book.reload} />}
+    {book.data && !docs.length && <Empty title="Nenhum documento encontrado" description="Tente outro termo de busca." icon={BookOpen} />}
+    {active && <div className="resource-split">
+      <section className="panel content-panel doc-list" aria-label="Documentos">
+        <SectionHead title="Documentos" />
+        {docs.map((doc) => <button key={doc.id} className={'doc-link' + (doc.id === active.id ? ' selected' : '')} onClick={() => setSelected(doc.id)}>
+          <BookOpen size={17} /><span><strong>{doc.title}</strong><small>{areaNames[doc.area] ?? 'Política transversal'}</small></span></button>)}
+      </section>
+      <article className="panel content-panel document">
+        <SectionHead title={active.title} action={<Badge tone="green">Versão {active.version}</Badge>} />
+        <div className="badges">{active.tags?.map((tag) => <Badge key={tag}>{tag}</Badge>)}</div>
+        <Markdown content={active.body} />
+      </article>
+    </div>}
+  </>
+}
+
+export function Memory() {
+  const { api, area } = useWorkspace()
+  const [error, setError] = useState<unknown>()
+  const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [editing, setEditing] = useState<Entry | null>(null)
+  const [deleting, setDeleting] = useState('')
+  const load = useCallback(() => api.json<{ entries: Entry[] }>('/memory'), [api])
+  const memory = useQuery(load)
+
+  async function action(work: () => Promise<unknown>, message: string) {
+    setBusy(true)
+    setError(undefined)
+    setNotice('')
+    try {
+      await work()
+      setNotice(message)
+      setEditing(null)
+      setDeleting('')
+      memory.reload()
+    } catch (caught) {
+      setError(caught)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = event.currentTarget
+    const body = String(new FormData(form).get('body')).trim()
+    if (!body) return
+    void action(async () => {
+      if (editing) await api.json('/memory/' + editing.id, 'PATCH', { body })
+      else await api.json('/memory', 'POST', { area, body })
+      form.reset()
+    }, editing ? 'Memória atualizada.' : 'Sugestão registrada. Revise antes de confirmar.')
+  }
+
+  return <>
+    <PageHead title="Memória do assistente" description="Consulte, confirme e remova preferências associadas à sua conta." />
+    <section className="panel content-panel">
+      <SectionHead title={editing ? 'Editar preferência' : 'Sugerir preferência'} description={editing ? undefined : 'Exemplo de preferência: prefiro gráficos diários.'} />
+      <form className="inline-form" key={editing?.id ?? 'new'} onSubmit={save}>
+        <input name="body" className="grow" aria-label="Preferência" placeholder="Digite uma preferência de trabalho…" required maxLength={500} defaultValue={editing?.body} />
+        <button type="submit" className="button primary" disabled={busy}>{editing ? <Pencil size={16} /> : <Plus size={16} />}{editing ? 'Salvar' : 'Sugerir'}</button>
+        {editing && <button type="button" className="button" onClick={() => setEditing(null)}>Cancelar edição</button>}
+      </form>
+    </section>
+    {error !== undefined && <ErrorBox error={error} />}
+    {notice && <Success>{notice}</Success>}
+    {memory.pending && <Loading />}
+    {memory.error !== undefined && <ErrorBox error={memory.error} retry={memory.reload} />}
+    {memory.data && <section className="panel content-panel">
+      <SectionHead title="Preferências registradas" />
+      {memory.data.entries.length === 0 && <Empty title="Sem memórias registradas" icon={Brain} />}
+      {memory.data.entries.map((entry) => <article className="entry" key={entry.id}>
+        <div><p>{entry.body}</p><span>{areaNames[entry.area] || 'Pessoal'} · {entry.scope === 'individual' ? 'Individual' : entry.scope}</span></div>
+        <Badge tone={entry.status === 'approved' ? 'green' : 'amber'}>{entry.status === 'approved' ? 'Confirmada' : 'A confirmar'}</Badge>
+        <div className="inline-actions">
+          {entry.status !== 'approved' && <button className="button compact" disabled={busy} onClick={() => void action(
+            () => api.json('/memory/' + entry.id, 'PATCH', { status: 'approved' }), 'Preferência confirmada.',
+          )}><ShieldCheck size={16} />Confirmar</button>}
+          <button aria-label="Editar memória" className="icon-button" disabled={busy} onClick={() => setEditing(entry)}><Pencil size={16} /></button>
+          {entry.id === deleting ? <><button className="button danger compact" disabled={busy} onClick={() => void action(
+            () => api.json('/memory/' + entry.id, 'DELETE'), 'Memória removida.',
+          )}>Confirmar exclusão</button><button className="button compact" onClick={() => setDeleting('')}>Cancelar</button></> :
+            <button aria-label="Excluir memória" className="icon-button" disabled={busy} onClick={() => setDeleting(entry.id)}><Trash2 size={16} /></button>}
+        </div>
+      </article>)}
+    </section>}
+  </>
+}
+
+function fileSize(bytes: number) {
+  if (bytes < 1024) return String(bytes) + ' B'
+  return new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 }).format(bytes / 1024) + ' KB'
+}
+
+export function Files() {
+  const { api, area, session } = useWorkspace()
+  const [error, setError] = useState<unknown>()
+  const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [deleting, setDeleting] = useState('')
+  const load = useCallback(() => api.json<{ files: FileEntry[] }>('/files' + query({ area })), [api, area])
+  const result = useQuery(load)
+
+  async function action(work: () => Promise<unknown>, message: string, reload = false) {
+    setBusy(true)
+    setError(undefined)
+    setNotice('')
+    try {
+      await work()
+      setNotice(message)
+      if (reload) result.reload()
+    } catch (caught) {
+      setError(caught)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function upload(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = event.currentTarget
+    const file = new FormData(form).get('file')
+    if (!(file instanceof File) || !file.size) return
+    void action(async () => {
+      await api.request('/files' + query({ area }), {
+        method: 'POST', body: file,
+        headers: { 'Content-Type': file.type || 'application/octet-stream', 'X-Filename': encodeURIComponent(file.name) },
+      })
+      form.reset()
+    }, 'Arquivo armazenado.', true)
+  }
+
+  return <section className="panel content-panel">
+    <SectionHead title="Arquivos da área" description="Consulte arquivos registrados para este setor." />
+    {canDevelop(session.role) && <form className="inline-form upload-form" onSubmit={upload}>
+      <label className="grow">Selecionar arquivo<input type="file" name="file" accept=".csv,.xlsx,.txt,.pdf" required /></label>
+      <button className="button primary" type="submit" disabled={busy}><FilePlus2 size={16} />Enviar arquivo</button>
+    </form>}
+    {error !== undefined && <ErrorBox error={error} />}
+    {notice && <Success>{notice}</Success>}
+    {result.pending && <Loading />}
+    {result.error !== undefined && <ErrorBox error={result.error} retry={result.reload} />}
+    {result.data && (result.data.files.length === 0 ? <Empty title="Nenhum arquivo disponível" icon={File} /> :
+      <DataTable columns={['Arquivo', 'Tamanho', 'Ações']} rows={result.data.files.map((file) => [
+        file.name, fileSize(file.size), <div className="inline-actions">
+          <button className="button compact" disabled={busy} onClick={() => void action(() => download(api, '/files/' + file.id, file.name), 'Download iniciado.')}><Download size={16} />Baixar</button>
+          {canDevelop(session.role) && (deleting === file.id ? <>
+            <button className="button danger compact" disabled={busy} onClick={() => void action(
+              () => api.json('/files/' + file.id, 'DELETE'), 'Arquivo removido.', true,
+            )}>Confirmar exclusão</button><button className="button compact" onClick={() => setDeleting('')}>Cancelar</button>
+          </> : <button aria-label={'Remover ' + file.name} className="icon-button" disabled={busy} onClick={() => setDeleting(file.id)}><Trash2 size={16} /></button>)}
+        </div>,
+      ])} />)}
+  </section>
+}

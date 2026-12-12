@@ -1,0 +1,33 @@
+[package]
+name = "enterprise-portal"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+base64.workspace = true
+reqwest.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tower-http = { version = "0.6", features = ["fs", "set-header"] }
+tower.workspace = true
+enterprise-mcp = { path = "../mcp" }
+argon2 = "0.5"
+async-stream = "0.3"
+futures-util = "0.3"
+subtle = "2"
+regex = "1"
+jsonwebtoken = { version = "9", default-features = true }
+rust_xlsxwriter = "0.93"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+csv = "1"
+laravel-rust = { version = "=0.3.0", default-features = false, features = ["redis"] }

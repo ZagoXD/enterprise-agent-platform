@@ -1,0 +1,68 @@
+#Requires -Version 7.2
+[CmdletBinding()]
+param(
+    [ValidateSet('setup','up','down','seed','test','preflight','demo','reset-demo')][string]$Command,
+    [switch]$ConfirmReset
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+Push-Location -LiteralPath $root
+try {
+    if (!(Test-Path -LiteralPath .env)) {
+        $secret = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+        $content = (Get-Content -LiteralPath .env.example -Raw).Replace('local-demo-change-this-setup-generates-a-new-secret', $secret)
+        [IO.File]::WriteAllText((Join-Path $root '.env'), $content)
+    }
+    $environment = @{}
+    Get-Content -LiteralPath .env | ForEach-Object {
+        if ($_ -match '^([A-Z_][A-Z0-9_]*)=(.*)$') { $environment[$Matches[1]] = $Matches[2].Trim() }
+    }
+    $options = @('compose','-f','compose.yaml')
+    if ($environment['GITHUB_MODE'] -eq 'real') { $options += @('-f', 'compose.github.yaml') }
+    $port = if ($environment['APP_PORT']) { $environment['APP_PORT'] } else { '8080' }
+    function Invoke-Compose {
+        & docker @options @args
+        if ($LASTEXITCODE -ne 0) { throw "Docker Compose retornou $LASTEXITCODE." }
+    }
+    switch ($Command) {
+        setup {
+            Invoke-Compose config -q
+            Write-Output 'Configuração local validada. Rode o comando up.'
+        }
+        up {
+            Invoke-Compose up -d --build --wait --wait-timeout 180
+            Write-Output "Portal: http://localhost:$port"
+        }
+        down { Invoke-Compose down }
+        seed { Invoke-Compose exec -T portal enterprise-portal seed }
+        test {
+            $env:SANDBOX_BASE_URL = "http://localhost:$port"
+            & node tests/integration/smoke.mjs
+            if ($LASTEXITCODE -ne 0) { throw 'A integração falhou.' }
+        }
+        preflight {
+            Invoke-Compose exec -T -e PREFLIGHT_ROLE=chat portal enterprise-portal preflight
+            if ($environment['LLM_MODE'] -eq 'real') {
+                Invoke-Compose exec -T -e PREFLIGHT_ROLE=agents dev enterprise-portal preflight
+            }
+            if ($environment['GITHUB_MODE'] -eq 'real') {
+                Invoke-Compose exec -T -e PREFLIGHT_ROLE=github gateway enterprise-portal preflight
+            }
+        }
+        demo {
+            Write-Output "Abra http://localhost:$port e entre como comercial.keyuser, senha SandboxDemo!2026."
+            Write-Output 'No Chatbot: Quantas notas fiscais foram emitidas hoje na filial 01?'
+            Write-Output 'Depois: Quero um dashboard das notas fiscais em tempo real.'
+            Write-Output 'Confirme a proposta e acompanhe o cartão no Development Hub.'
+        }
+        'reset-demo' {
+            if (!$ConfirmReset -or $environment['GITHUB_MODE'] -eq 'real' -or $environment['LLM_MODE'] -eq 'real') {
+                throw 'Para apagar os volumes, use modo mock e repita o comando com -ConfirmReset.'
+            }
+            Invoke-Compose down -v
+            Invoke-Compose up -d --build --wait --wait-timeout 180
+        }
+    }
+} finally {
+    Pop-Location
+}

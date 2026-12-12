@@ -1,0 +1,53 @@
+export type Draft = {
+  id?: string
+  title: string
+  description?: string
+  objective?: string
+  area?: string
+  revision?: number
+  nonce?: string
+  scope?: string[]
+  acceptance_criteria?: string[]
+  spec?: { objective?: string; scope?: string[]; acceptance_criteria?: string[]; data_sources?: string[] }
+}
+export type ToolResult = { name: string; data: Record<string, unknown> }
+export type ChatResult = {
+  text: string
+  conversation_id: string
+  draft?: Draft | null
+  task?: { id: string; code?: string; title?: string; status?: string } | null
+  tool?: ToolResult | null
+}
+export type ChatMessage = Omit<ChatResult, 'conversation_id'> & { id?: string; role: string }
+
+export async function readChat(response: Response, onDelta: (text: string) => void): Promise<ChatResult> {
+  if (!response.headers.get('content-type')?.includes('text/event-stream')) return response.json()
+  const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader()
+  if (!reader) throw new Error('Streaming body missing')
+  let pending = ''
+  let result: ChatResult | undefined
+  const parse = (frame: string) => {
+    const lines = frame.split(/\r?\n/)
+    const type = lines.find((line) => line.startsWith('event:'))?.slice(6).trim()
+    const payload = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n')
+    if (!payload) return
+    if (type === 'delta') onDelta((JSON.parse(payload) as { text: string }).text)
+    if (type === 'result') result = JSON.parse(payload) as ChatResult
+    if (type === 'error') throw new Error('Chat event failure')
+  }
+  try {
+    for (;;) {
+      const part = await reader.read()
+      if (part.done) break
+      pending += part.value
+      const frames = pending.split(/\r?\n\r?\n/)
+      pending = frames.pop() ?? ''
+      frames.forEach(parse)
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined)
+    reader.releaseLock()
+  }
+  if (!result) throw new Error('Chat result missing')
+  return result
+}

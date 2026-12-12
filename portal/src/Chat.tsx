@@ -1,0 +1,213 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { ArrowUp, Bot, ClipboardCheck, FileText, GitPullRequest, History, Plus, Sparkles, StopCircle, X } from 'lucide-react'
+import { query } from './api'
+import { areaNames } from './areas'
+import { readChat, type ChatMessage, type Draft, type ToolResult } from './chatProtocol'
+import { brl, dateTime, number, shortDate } from './model'
+import { Badge, Empty, ErrorBox, Loading, PageHead, useQuery } from './shared'
+import { canDevelop, useWorkspace } from './workspace'
+
+type Conversation = { id: string; title: string }
+type HistoryResult = { conversations: Conversation[]; messages: ChatMessage[]; conversation_id?: string }
+
+const defaultSuggestions = [
+  'Quais são as regras de acesso ao portal?',
+  'Como funciona o Development Hub?',
+]
+const suggestions: Record<string, string[]> = {
+  comercial: ['Quantas notas fiscais foram emitidas hoje na filial 01?', 'Quero um dashboard das notas fiscais em tempo real com filtro de filial, total e gráfico diário.'],
+  compras: ['Quero exportar os pedidos de compra para Excel.', 'Como são organizados os pedidos de compra?'],
+}
+
+function ToolCard({ tool }: { tool: ToolResult }) {
+  const data = tool.data
+  const count = typeof data.count === 'number' ? number(data.count) : undefined
+  const amount = typeof data.total_cents === 'number' ? brl(data.total_cents) : undefined
+  const listLength = Array.isArray(data.items) ? data.items.length : undefined
+  const source = typeof data.source === 'string' ? data.source : 'Catálogo de filiais'
+  const filters = data.filters as Record<string, unknown> | undefined
+  const asOf = typeof data.as_of === 'string' ? data.as_of : undefined
+  return <div className="tool-card"><div className="tool-head"><FileText size={16} /><strong>Consulta ao ERP</strong><Badge tone="purple">MCP</Badge></div>
+    {count && <p><strong>{count}</strong> {tool.name.includes('invoice') ? 'notas' : 'registros'}</p>}
+    {amount && <p>{amount} em valor bruto</p>}
+    {!count && listLength !== undefined && <p>{number(listLength)} registros retornados</p>}
+    {filters && typeof filters.branch_id === 'string' && <p>Filial {filters.branch_id} · {shortDate(String(filters.date_from))} a {shortDate(String(filters.date_to))}</p>}
+    <small>Fonte {source}{asOf && ' · ' + dateTime(asOf)}</small>
+  </div>
+}
+
+function DraftCard({ draft, approve, disabled }: { draft: Draft; approve: () => void; disabled: boolean }) {
+  const scope = draft.spec?.scope ?? draft.scope ?? []
+  const criteria = draft.spec?.acceptance_criteria ?? draft.acceptance_criteria ?? []
+  return <div className="draft-card">
+    <div className="tool-head"><ClipboardCheck size={17} /><strong>Proposta de desenvolvimento</strong><Badge tone="amber">Rascunho</Badge></div>
+    <h3>{draft.title}</h3>
+    {(draft.spec?.objective || draft.objective || draft.description) && <p>{draft.spec?.objective || draft.objective || draft.description}</p>}
+    {scope.length > 0 && <><strong>Escopo</strong><ul>{scope.map((item) => <li key={item}>{item}</li>)}</ul></>}
+    {criteria.length > 0 && <><strong>Critérios de aceite</strong><ul>{criteria.map((item) => <li key={item}>{item}</li>)}</ul></>}
+    <button className="button primary" disabled={disabled} onClick={approve}><ClipboardCheck size={16} /> Confirmar e colocar na fila</button>
+  </div>
+}
+
+function Message({ message, action }: { message: ChatMessage; action?: () => void }) {
+  const own = message.role === 'user'
+  return <div className={'message' + (own ? ' user-message' : '')}>
+    {!own && <div className="bot-avatar"><Bot size={17} /></div>}
+    <div className="message-body">
+      {message.text && <div className="bubble">{message.text}</div>}
+      {message.tool && <ToolCard tool={message.tool} />}
+      {message.draft && <DraftCard draft={message.draft} approve={() => action?.()} disabled={!action} />}
+      {message.task?.id && <a className="task-link" href={'#/hub/' + message.task.id}><GitPullRequest size={16} />Abrir tarefa {message.task.code ?? ''}</a>}
+    </div>
+  </div>
+}
+
+export function Chat({ embedded = false, onClose }: { embedded?: boolean; onClose?: () => void }) {
+  const { api, area, session } = useWorkspace()
+  const [conversation, setConversation] = useState('')
+  const [draftText, setDraftText] = useState('')
+  const [local, setLocal] = useState<ChatMessage[] | undefined>()
+  const [streaming, setStreaming] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>()
+  const [confirmed, setConfirmed] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(!embedded)
+  const controller = useRef<AbortController | null>(null)
+  const bottom = useRef<HTMLDivElement>(null)
+  const conversationRef = useRef('')
+  const mounted = useRef(false)
+
+  const load = useCallback(() => api.json<HistoryResult>('/chat' + query({ area, conversation_id: conversation === 'new' ? undefined : conversation })), [api, area, conversation])
+  const history = useQuery(load)
+  const messages = local ?? (conversation === 'new' ? [] : history.data?.messages ?? [])
+  const activeConversation = conversation === 'new' ? undefined : conversation || history.data?.conversation_id
+  const currentProposals = messages.filter((message) => message.draft)
+  const proposal = currentProposals.at(-1)?.draft
+  const latestProposal = messages.map((message) => Boolean(message.draft)).lastIndexOf(true)
+  const taskExists = messages.slice(latestProposal + 1).some((message) => message.task)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      controller.current?.abort()
+    }
+  }, [])
+
+  useEffect(() => {
+    bottom.current?.scrollIntoView({ block: 'nearest' })
+  }, [messages.length, streaming])
+
+  function select(id: string) {
+    conversationRef.current = id === 'new' ? '' : id
+    setConversation(id)
+    setLocal(undefined)
+    setConfirmed(false)
+    setError(undefined)
+  }
+
+  async function send(text: string) {
+    const value = text.trim()
+    if (!value || controller.current) return
+    const signal = new AbortController()
+    controller.current = signal
+    const previous = messages
+    setBusy(true)
+    setError(undefined)
+    setDraftText('')
+    setStreaming('')
+    setLocal([...previous, { role: 'user', text: value }])
+    try {
+      const response = await api.request('/chat', {
+        method: 'POST',
+        headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ area, text: value, conversation_id: activeConversation }),
+        signal: signal.signal,
+      })
+      const result = await readChat(response, (piece) => {
+        if (mounted.current) setStreaming((current) => current + piece)
+      })
+      if (mounted.current) {
+        if (result.conversation_id !== conversationRef.current) {
+          conversationRef.current = result.conversation_id
+          setConversation(result.conversation_id)
+        }
+        setLocal([...previous, { role: 'user', text: value }, { ...result, role: 'assistant' }])
+        if (result.draft) setConfirmed(false)
+      }
+    } catch (caught) {
+      if (mounted.current) {
+        if (!signal.signal.aborted) setError(caught)
+        setDraftText(signal.signal.aborted ? '' : value)
+        setLocal(signal.signal.aborted ? undefined : previous)
+        if (signal.signal.aborted) history.reload()
+      }
+    } finally {
+      controller.current = null
+      if (mounted.current) {
+        setBusy(false)
+        setStreaming('')
+      }
+    }
+  }
+
+  async function confirm() {
+    if (busy || confirmed || !proposal) return
+    // The conversation binds the confirmation to its tracked proposal and records the resulting task in history.
+    setConfirmed(true)
+    await send('Gostei, pode implementar')
+    setConfirmed(false)
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    void send(draftText)
+  }
+
+  return <div className={embedded ? 'chat-embedded' : 'chat-page'}>
+    {!embedded && <PageHead title="Assistente" description="Consulte dados do ERP, tire dúvidas sobre o playbook e refine solicitações." actions={<Badge tone="purple">{areaNames[area]}</Badge>} />}
+    {embedded && <header className="drawer-head"><div className="tool-head"><div className="bot-avatar"><Sparkles size={17} /></div><div><strong>Assistente</strong><p>{areaNames[area]}</p></div></div>
+      <button className="icon-button" type="button" aria-label="Fechar assistente" onClick={onClose}><X size={19} /></button></header>}
+    <div className="panel chat-panel">
+      <div className="chat-toolbar">
+        <button className={'icon-button' + (historyOpen ? ' selected' : '')} title="Histórico" aria-label="Histórico de conversas" aria-pressed={historyOpen} onClick={() => setHistoryOpen(!historyOpen)}><History size={17} /></button>
+        <button className="button compact" disabled={busy} onClick={() => select('new')}><Plus size={16} />Nova conversa</button>
+        <span className="spacer" /><Badge tone={session.mode.llm === 'mock' ? 'amber' : 'green'}>{session.mode.llm === 'mock' ? 'LLM mock' : 'LLM ativo'}</Badge>
+      </div>
+      <div className="chat-grid">
+        {historyOpen && <aside className="chat-history"><h2>Conversas</h2>
+          {history.pending && <Loading />}
+          {!history.pending && !history.data?.conversations?.length && <p>Nenhuma conversa recente.</p>}
+          {history.data?.conversations?.map((item) => <button key={item.id} disabled={busy} className={item.id === activeConversation ? 'selected' : ''} onClick={() => select(item.id)}>{item.title || 'Conversa'}</button>)}
+        </aside>}
+        <div className="chat-thread">
+          <div className="chat-messages" role="log" aria-label="Mensagens da conversa" aria-live="polite">
+            {history.pending && !messages.length && conversation !== 'new' && <Loading label="Buscando conversa…" />}
+            {history.error !== undefined && <ErrorBox error={history.error} retry={history.reload} />}
+            {!messages.length && (!history.pending || conversation === 'new') && <div className="chat-intro">
+              <Empty title="Como posso ajudar?" description={'Consultas e propostas em ' + areaNames[area] + '.'} icon={Sparkles} />
+              <div className="suggestions">{(suggestions[area] ?? defaultSuggestions).map((text) => <button className="button" key={text} onClick={() => void send(text)}>{text}</button>)}</div>
+            </div>}
+            {messages.map((message, index) => <Message key={message.id ?? index} message={message}
+              action={index === latestProposal && !busy && !confirmed && !taskExists && canDevelop(session.role) ? () => void confirm() : undefined} />)}
+            {streaming && <Message message={{ role: 'assistant', text: streaming }} />}
+            {busy && !streaming && <Loading label="Preparando resposta…" />}
+            <div ref={bottom} />
+          </div>
+          {error !== undefined && <ErrorBox error={error} />}
+          <form className="compose" onSubmit={submit}>
+            <textarea aria-label="Mensagem para o assistente" placeholder="Digite uma pergunta ou solicitação…" value={draftText} maxLength={4000} rows={2}
+              onChange={(event) => setDraftText(event.target.value)} onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault()
+                  void send(draftText)
+                }
+              }} />
+            {busy ? <button type="button" className="button" aria-label="Cancelar resposta" onClick={() => controller.current?.abort()}><StopCircle size={19} /></button> :
+              <button type="submit" className="button primary" disabled={!draftText.trim()} aria-label="Enviar mensagem"><ArrowUp size={20} /></button>}
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+}

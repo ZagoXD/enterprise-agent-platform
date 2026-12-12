@@ -1,0 +1,17 @@
+services:
+  gateway:
+    volumes:
+      - type: bind
+        source: ${GITHUB_PEM_HOST_PATH:?Defina GITHUB_PEM_HOST_PATH}
+        target: /run/secrets/github-app.pem
+        read_only: true
+        bind:
+          create_host_path: false
+  merge:
+    volumes:
+      - type: bind
+        source: ${GITHUB_PEM_HOST_PATH:?Defina GITHUB_PEM_HOST_PATH}
+        target: /run/secrets/github-app.pem
+        read_only: true
+        bind:
+          create_host_path: false

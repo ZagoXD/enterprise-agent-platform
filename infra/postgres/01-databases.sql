@@ -1,0 +1,10 @@
+CREATE ROLE portal LOGIN PASSWORD 'local_demo' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+CREATE ROLE erp_reader LOGIN PASSWORD 'local_demo' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+CREATE DATABASE portal_db OWNER portal;
+CREATE DATABASE erp_mock_db;
+REVOKE ALL ON DATABASE portal_db, erp_mock_db FROM PUBLIC;
+REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC;
+GRANT CONNECT ON DATABASE portal_db TO portal;
+GRANT CONNECT ON DATABASE erp_mock_db TO erp_reader;
+ALTER ROLE erp_reader IN DATABASE erp_mock_db SET default_transaction_read_only TO on;
+ALTER ROLE erp_reader IN DATABASE erp_mock_db SET statement_timeout TO '3s';
