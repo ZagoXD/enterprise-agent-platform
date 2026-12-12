@@ -8,7 +8,7 @@ import { areas, areaNames, samples, type Area } from './areas'
 import { Chat } from './Chat'
 import { Activity, Home, Technology } from './Home'
 import { Hub, TaskDetail, Workers } from './Hub'
-import { Files, Memory, Playbook } from './Resources'
+import { Audit, Files, Memory, Playbook } from './Resources'
 import { ArrowLink, Badge, DataTable, Empty, ErrorBox, Loading, PageHead, SectionHead } from './shared'
 import { Directory, Invoices } from './modules/Invoices'
 import { Inventory } from './modules/Inventory'
@@ -159,7 +159,7 @@ function Workspace({ session, signedOut }: { session: Session; signedOut: () => 
   const requestedArea = (page === 'area' || page === 'chat') && known ? known.id : currentArea
   const contextArea = session.areas.includes(requestedArea) ? requestedArea : session.area
   const inaccessible = (page === 'area' || page === 'chat') && sub && (!known || !session.areas.includes(known.id))
-  const title = page === 'area' && known ? known.name : page === 'workers' ? 'Workers' : navigation.find((entry) => entry.id === page)?.label
+  const title = page === 'area' && known ? known.name : page === 'workers' ? 'Workers' : page === 'audit' ? 'Auditoria' : navigation.find((entry) => entry.id === page)?.label
   const activePage = page === 'workers' ? 'hub' : page
   const initials = (session.name || session.username).split(/[.\s]+/).slice(0, 2).map((part) => part.charAt(0)).join('').toUpperCase()
   const roleLabel = isAdmin(session.role) ? 'Administração' : canDevelop(session.role) ? 'Keyuser' : 'Funcionário'
@@ -206,6 +206,7 @@ function Workspace({ session, signedOut }: { session: Session; signedOut: () => 
   else if (page === 'chat') content = <Chat key={contextArea} />
   else if (page === 'playbook') content = <Playbook key={contextArea} />
   else if (page === 'memory') content = <Memory />
+  else if (page === 'audit') content = isAdmin(session.role) ? <Audit /> : <Denied />
   else if (page === 'activity') content = <Activity />
   else if (page === 'hub') content = sub ? <TaskDetail id={sub} key={sub} /> : canDevelop(session.role) ? <Hub /> : <Denied />
   else if (page === 'workers') content = isAdmin(session.role) ? <Workers /> : <Denied />

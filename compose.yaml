@@ -1,6 +1,7 @@
 name: enterprise-agent-platform
 x-core: &core
   image: enterprise-agent-core:local
+  pull_policy: never
   restart: unless-stopped
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]

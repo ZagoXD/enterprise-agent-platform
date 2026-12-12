@@ -13,6 +13,7 @@ const API: &str = "https://api.github.com";
 
 struct Gateway {
     client: Client,
+    endpoint: String,
     owner: String,
     repo: String,
     base: String,
@@ -101,6 +102,7 @@ impl Gateway {
         }
         Ok(Self {
             client,
+            endpoint: API.into(),
             owner,
             repo,
             base,
@@ -119,7 +121,10 @@ impl Gateway {
             .client
             .request(
                 method,
-                format!("{API}/repos/{}/{}{}", self.owner, self.repo, path),
+                format!(
+                    "{}/repos/{}/{}{}",
+                    self.endpoint, self.owner, self.repo, path
+                ),
             )
             .bearer_auth(&self.token)
             .header("Accept", "application/vnd.github+json")
@@ -214,7 +219,7 @@ impl Gateway {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Check {
     Pending,
     Passed,
@@ -461,10 +466,15 @@ async fn verify_commit(
 
 fn valid_pr(gateway: &Gateway, pr: &Value, branch: &str, head: &str) -> bool {
     let repo = format!("{}/{}", gateway.owner, gateway.repo);
+    let same_repo = |remote: &Value| {
+        remote
+            .as_str()
+            .is_some_and(|remote| remote.eq_ignore_ascii_case(&repo))
+    };
     pr["base"]["ref"] == gateway.base
-        && pr["base"]["repo"]["full_name"] == repo
+        && same_repo(&pr["base"]["repo"]["full_name"])
         && pr["head"]["ref"] == branch
-        && pr["head"]["repo"]["full_name"] == repo
+        && same_repo(&pr["head"]["repo"]["full_name"])
         && pr["head"]["sha"] == head
 }
 
@@ -558,6 +568,8 @@ fn blocked(reason: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::collections::HashMap;
     #[test]
     fn rejects_alternate_manifest_bytes_or_branch() {
         let content = "{\"schema_version\":1,\"kind\":\"purchase_export\"}\n";
@@ -568,5 +580,45 @@ mod tests {
         assert!(approved(&task).is_some());
         task["artifact"]["path"] = json!(".github/workflows/ci.yml");
         assert!(approved(&task).is_none());
+    }
+
+    #[tokio::test]
+    async fn checks_require_the_expected_head_and_successful_job() {
+        const HEAD: &str = "1111111111111111111111111111111111111111";
+        const NEXT: &str = "2222222222222222222222222222222222222222";
+        let api=Router::new()
+            .route("/repos/owner/repo/actions/workflows/ci.yml/runs",get(|Query(query):Query<HashMap<String,String>>|async move {
+                let sha=&query["head_sha"];
+                Json(json!({"workflow_runs":[{"head_sha":sha,"event":"pull_request","status":"completed",
+                    "conclusion":"success","id":8,"run_attempt":1}]}))
+            }))
+            .route("/repos/owner/repo/actions/runs/8/attempts/1/jobs",get(||async {
+                Json(json!({"jobs":[{"name":"verify","head_sha":HEAD,"conclusion":"success"},
+                    {"name":"verify","head_sha":NEXT,"conclusion":"neutral"}]}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, api).await.unwrap();
+        });
+        let gateway = Gateway {
+            client: Client::new(),
+            endpoint,
+            owner: "owner".into(),
+            repo: "repo".into(),
+            base: "main".into(),
+            token: "test-token".into(),
+            check: "verify".into(),
+        };
+        assert_eq!(
+            gateway.checks(HEAD, "pull_request").await.unwrap(),
+            Check::Passed
+        );
+        assert_eq!(
+            gateway.checks(NEXT, "pull_request").await.unwrap(),
+            Check::Failed
+        );
+        assert_eq!(gateway.checks(HEAD, "push").await.unwrap(), Check::Pending);
+        server.abort();
     }
 }

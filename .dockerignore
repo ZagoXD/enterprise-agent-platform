@@ -3,7 +3,7 @@
 .env.*
 *.pem
 *.key
-planejamento-okubo-sandbox.md
+planejamento-*.md
 **/node_modules
 **/dist
 target

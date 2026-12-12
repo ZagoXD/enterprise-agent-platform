@@ -67,15 +67,24 @@ export function Activity({ embedded = false }: { embedded?: boolean }) {
 }
 
 export function Technology({ embedded = false }: { embedded?: boolean }) {
-  const { api, session } = useWorkspace()
-  const load = useCallback(() => api.request('/health').then(() => true), [api])
+  const { session } = useWorkspace()
+  const load = useCallback(async () => {
+    const response = await fetch('/ready', { headers: { Accept: 'application/json' } })
+    if (!response.ok) throw new Error('Serviços indisponíveis')
+    return response.json() as Promise<{ status: string; postgres: boolean; mcp: boolean; redis: boolean }>
+  }, [])
   const result = useQuery(load, 15_000)
   if (!isAdmin(session.role)) return <p className="notice error" role="alert">403 · acesso restrito ao perfil de TI ou Direção.</p>
   return <section className="panel content-panel">
     <SectionHead title={embedded ? 'Operação' : 'Saúde dos serviços'} description="Acompanhe a conexão do portal e os modos ativos."
-      action={<ArrowLink href="#/workers">Administrar workers</ArrowLink>} />
+      action={<><ArrowLink href="#/audit">Auditoria</ArrowLink><ArrowLink href="#/workers">Administrar workers</ArrowLink></>} />
     <div className="entry"><div className="stat-icon tone-blue"><Network size={18} /></div><div><strong>API do portal</strong><span>Health endpoint</span></div>
-      <Badge tone={result.pending ? 'slate' : result.error !== undefined ? 'red' : 'green'}>{result.pending ? 'Consultando' : result.error !== undefined ? 'Indisponível' : 'Online'}</Badge></div>
+      <Badge tone={result.pending ? 'slate' : result.data?.status !== 'ready' ? 'red' : 'green'}>{result.pending ? 'Consultando' : result.data?.status !== 'ready' ? 'Indisponível' : 'Online'}</Badge></div>
+    {result.data && <div className="badges">
+      <Badge tone={result.data.postgres ? 'green' : 'red'}>PostgreSQL</Badge>
+      <Badge tone={result.data.mcp ? 'green' : 'red'}>MCP</Badge>
+      <Badge tone={result.data.redis ? 'green' : 'red'}>Redis</Badge>
+    </div>}
     <div className="entry"><div className="stat-icon tone-purple"><Sparkles size={18} /></div><div><strong>Processamento de linguagem</strong><span>Chat e worker de agentes</span></div><Badge tone="purple">{session.mode.llm}</Badge></div>
     <div className="entry"><div className="stat-icon tone-green"><GitPullRequest size={18} /></div><div><strong>Integração GitHub</strong><span>Gateway de publicação</span></div><Badge tone="green">{session.mode.github}</Badge></div>
   </section>

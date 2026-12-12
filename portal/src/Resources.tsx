@@ -1,9 +1,10 @@
 import { useCallback, useState, type FormEvent } from 'react'
-import { BookOpen, Brain, Download, File, FilePlus2, Pencil, Plus, Search, ShieldCheck, Trash2 } from 'lucide-react'
+import { BookOpen, Brain, Download, File as FileIcon, FilePlus2, Pencil, Plus, Search, ShieldCheck, Trash2 } from 'lucide-react'
 import { download, query } from './api'
 import { areaNames } from './areas'
+import { dateTime } from './model'
 import { Badge, DataTable, Empty, ErrorBox, Loading, PageHead, SectionHead, Success, useQuery } from './shared'
-import { canDevelop, useWorkspace } from './workspace'
+import { canDevelop, isAdmin, useWorkspace } from './workspace'
 
 type Document = { id: string; title: string; area: string; body: string; version: number; tags: string[]; status: string }
 type Entry = { id: string; body: string; area: string; scope: string; status: string }
@@ -22,9 +23,13 @@ function Markdown({ content }: { content: string }) {
 }
 
 export function Playbook() {
-  const { api, area } = useWorkspace()
+  const { api, area, session } = useWorkspace()
   const [search, setSearch] = useState('')
   const [selected, setSelected] = useState('')
+  const [pendingVersion, setPendingVersion] = useState<{ id: string; version: number }>()
+  const [notice, setNotice] = useState('')
+  const [actionError, setActionError] = useState<unknown>()
+  const [busy, setBusy] = useState(false)
   const load = useCallback(() => api.json<{ documents: Document[] }>('/playbook' + query({ area, q: search })), [api, area, search])
   const book = useQuery(load)
   const docs = book.data?.documents ?? []
@@ -33,6 +38,45 @@ export function Playbook() {
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setSearch(String(new FormData(event.currentTarget).get('q')).trim())
+  }
+
+  async function suggest(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!active) return
+    const body = String(new FormData(event.currentTarget).get('body')).trim()
+    if (!body) return
+    setBusy(true)
+    setActionError(undefined)
+    setNotice('')
+    try {
+      const draft = await api.json<{ id: string; version: number }>('/playbook', 'POST', { id: active.id, body })
+      setPendingVersion(draft)
+      setNotice('Versão ' + draft.version + ' registrada como rascunho para revisão.')
+    } catch (caught) {
+      setActionError(caught)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function approve(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!active) return
+    const version = Number(new FormData(event.currentTarget).get('version'))
+    if (!Number.isInteger(version) || version < 1) return
+    setBusy(true)
+    setActionError(undefined)
+    setNotice('')
+    try {
+      await api.json('/playbook/' + encodeURIComponent(active.id) + '/approve', 'POST', { version })
+      setPendingVersion(undefined)
+      setNotice('Versão aprovada e publicada no playbook.')
+      book.reload()
+    } catch (caught) {
+      setActionError(caught)
+    } finally {
+      setBusy(false)
+    }
   }
 
   return <>
@@ -54,8 +98,53 @@ export function Playbook() {
         <SectionHead title={active.title} action={<Badge tone="green">Versão {active.version}</Badge>} />
         <div className="badges">{active.tags?.map((tag) => <Badge key={tag}>{tag}</Badge>)}</div>
         <Markdown content={active.body} />
+        {notice && <Success>{notice}</Success>}
+        {actionError !== undefined && <ErrorBox error={actionError} />}
+        {canDevelop(session.role) && <details className="detail-block" key={active.id + '-' + active.version}>
+          <summary>Propor nova versão</summary>
+          <form className="stacked-form" onSubmit={(event) => void suggest(event)}>
+            <label>Conteúdo do rascunho<textarea name="body" defaultValue={active.body} rows={7} required maxLength={10000} /></label>
+            <button className="button form-action" disabled={busy} type="submit">Enviar para revisão</button>
+          </form>
+        </details>}
+        {isAdmin(session.role) && <details className="detail-block" key={active.id + '-' + pendingVersion?.version}>
+          <summary>Aprovar versão revisada</summary>
+          <form className="inline-form" onSubmit={(event) => void approve(event)}>
+            <label>Versão<input type="number" name="version" min={1} max={10000} required defaultValue={pendingVersion?.id === active.id ? pendingVersion.version : undefined} /></label>
+            <button className="button" disabled={busy} type="submit">Publicar versão</button>
+          </form>
+        </details>}
       </article>
     </div>}
+  </>
+}
+
+type AuditRecord = { id: number; action: string; area: string | null; date: string; detail?: unknown }
+type AuditUsage = { area: string; model: string; calls: number; reserved_micros: number; actual_micros: number | null }
+
+export function Audit() {
+  const { api } = useWorkspace()
+  const load = useCallback(() => api.json<{ entries: AuditRecord[]; usage: AuditUsage[] }>('/admin/audit'), [api])
+  const audit = useQuery(load, 10_000)
+  const usd = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 })
+  return <>
+    <PageHead title="Auditoria" description="Consulte eventos do portal e o consumo de processamento de linguagem." />
+    {audit.pending && <Loading />}
+    {audit.error !== undefined && <ErrorBox error={audit.error} retry={audit.reload} />}
+    {audit.data && <>
+      <section className="panel content-panel"><SectionHead title="Consumo do assistente neste mês" />
+        {audit.data.usage.length === 0 ? <Empty title="Sem processamento real registrado" icon={Brain} /> : <DataTable
+          columns={['Área', 'Modelo', 'Chamadas', 'Reservado', 'Valor apurado']}
+          rows={audit.data.usage.map((row) => [areaNames[row.area] ?? row.area, row.model, row.calls, usd.format(row.reserved_micros / 1_000_000),
+            row.actual_micros === null ? 'Pendente' : usd.format(row.actual_micros / 1_000_000)])} />}
+      </section>
+      <section className="panel content-panel"><SectionHead title="Atividade auditada" />
+        {audit.data.entries.length === 0 ? <Empty title="Nenhum evento registrado" icon={ShieldCheck} /> : <DataTable
+          columns={['Horário', 'Área', 'Ação', 'Evento']}
+          rows={audit.data.entries.map((entry) => [dateTime(entry.date), entry.area ? areaNames[entry.area] ?? entry.area : 'Geral', entry.action,
+            entry.detail && typeof entry.detail === 'object' ? <details className="detail-block"><summary>#{entry.id}</summary><pre className="event-code">{JSON.stringify(entry.detail, null, 2)}</pre></details> : '#' + entry.id])} />}
+      </section>
+    </>}
   </>
 }
 
@@ -189,7 +278,7 @@ export function Files() {
     {notice && <Success>{notice}</Success>}
     {result.pending && <Loading />}
     {result.error !== undefined && <ErrorBox error={result.error} retry={result.reload} />}
-    {result.data && (result.data.files.length === 0 ? <Empty title="Nenhum arquivo disponível" icon={File} /> :
+    {result.data && (result.data.files.length === 0 ? <Empty title="Nenhum arquivo disponível" icon={FileIcon} /> :
       <DataTable columns={['Arquivo', 'Tamanho', 'Ações']} rows={result.data.files.map((file) => [
         file.name, fileSize(file.size), <div className="inline-actions">
           <button className="button compact" disabled={busy} onClick={() => void action(() => download(api, '/files/' + file.id, file.name), 'Download iniciado.')}><Download size={16} />Baixar</button>

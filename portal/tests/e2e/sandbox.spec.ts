@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 import { dateKey } from '../../src/model'
 
@@ -128,7 +130,7 @@ test('sends Comercial and Compras proposals in separate sessions and observes mo
 
 test('confirms a memory, persists it across reload and authorizes private file actions', async ({ page, browser, baseURL }) => {
   const unique = Date.now()
-  await signIn(page, 'comercial.keyuser')
+  const session = await signIn(page, 'comercial.keyuser')
   await page.goto('/#/memory')
   const preference = 'Preferência E2E ' + unique
   await page.getByRole('textbox', { name: 'Preferência' }).fill(preference)
@@ -146,34 +148,41 @@ test('confirms a memory, persists it across reload and authorizes private file a
   await page.goto('/#/area/comercial/files')
   const filename = 'portal-e2e-' + unique + '.csv'
   await page.getByLabel('Selecionar arquivo').setInputFiles({ name: filename, mimeType: 'text/csv', buffer: Buffer.from('item,total\nDemo,15\n') })
-  const uploaded = page.waitForResponse((response) => response.url().includes('/api/files?') && response.request().method() === 'POST')
+  const uploaded = page.waitForResponse((response) => response.url().includes('/api/files?') && response.request().method() === 'POST', { timeout: 10_000 })
   await page.getByRole('button', { name: 'Enviar arquivo' }).click()
   const response = await uploaded
   expect(response.ok()).toBeTruthy()
-  const { id } = await response.json()
   const row = page.getByRole('row', { name: new RegExp(filename) })
   await expect(row).toBeVisible()
-  const download = page.waitForEvent('download')
-  await row.getByRole('button', { name: 'Baixar' }).click()
-  expect((await download).suggestedFilename()).toBe(filename)
-
-  const other = await browser.newContext({ baseURL })
+  const catalog: { files: Array<{ name: string; id: string }> } = await (await page.request.get('/api/files?area=comercial')).json()
+  const id = catalog.files.find((file) => file.name === filename)?.id
+  expect(id).toBeTruthy()
   try {
-    const rh = await other.newPage()
-    await signIn(rh, 'rh.keyuser')
-    const forbidden = await rh.request.get('/api/files/' + id)
-    expect([403, 404]).toContain(forbidden.status())
-  } finally {
-    await other.close()
-  }
+    const download = page.waitForEvent('download', { timeout: 10_000 })
+    await row.getByRole('button', { name: 'Baixar' }).click()
+    expect((await download).suggestedFilename()).toBe(filename)
 
-  await row.getByRole('button', { name: 'Remover ' + filename }).click()
-  await row.getByRole('button', { name: 'Confirmar exclusão' }).click()
-  await expect(row).toHaveCount(0)
+    const other = await browser.newContext({ baseURL })
+    try {
+      const rh = await other.newPage()
+      await signIn(rh, 'rh.keyuser')
+      const forbidden = await rh.request.get('/api/files/' + id)
+      expect([403, 404]).toContain(forbidden.status())
+    } finally {
+      await other.close()
+    }
+
+    await row.getByRole('button', { name: 'Remover ' + filename }).click()
+    await row.getByRole('button', { name: 'Confirmar exclusão' }).click()
+    await expect(row).toHaveCount(0)
+  } finally {
+    await page.request.delete('/api/files/' + id, { headers: { 'X-CSRF-Token': session.csrf } })
+  }
 })
 
 test('renders the dashboard and exports Excel after rebuilding with both approved artifacts', async ({ page, browser, baseURL }) => {
   test.skip(process.env.E2E_EXTENSIONS !== '1', 'Exige rebuild do portal com os dois artefatos aprovados.')
+  test.setTimeout(90_000)
   const commercial = await signIn(page, 'comercial.keyuser')
   await page.goto('/#/area/comercial/dashboard')
   await expect(page.getByRole('link', { name: 'Dashboard de notas', exact: true })).toBeVisible()
@@ -185,9 +194,21 @@ test('renders the dashboard and exports Excel after rebuilding with both approve
   const snapshot = await (await page.request.post('/api/erp/invoice_summary', {
     data: { area: 'comercial', ...filters }, headers: { 'X-CSRF-Token': commercial.csrf },
   })).json()
-  await expect(page.locator('.stat').filter({ hasText: 'Notas emitidas' }).locator('strong')).toHaveText(
-    new Intl.NumberFormat('pt-BR').format(snapshot.count),
-  )
+  const count = page.locator('.stat').filter({ hasText: 'Notas emitidas' }).locator('strong')
+  const format = (value: number) => new Intl.NumberFormat('pt-BR').format(value)
+  await expect(count).toHaveText(format(snapshot.count))
+  if (process.env.E2E_MUTATE_FIXTURE === '1') {
+    const id = 'PORTAL-E2E-' + Date.now()
+    const fixture = (sql: string) => execFileSync('docker', [
+      'compose', 'exec', '-T', 'postgres', 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', 'erp_mock_db', '-tA', '-c', sql,
+    ], { cwd: fileURLToPath(new URL('../../../', import.meta.url)), timeout: 15_000, encoding: 'utf8' })
+    fixture("SELECT fixture.add_demo_invoice('01',(now() AT TIME ZONE 'America/Sao_Paulo')::date,'" + id + "',12345)")
+    try {
+      await expect(count).toHaveText(format(snapshot.count + 1), { timeout: 35_000 })
+    } finally {
+      fixture("DELETE FROM fixture.sf2 WHERE f2_filial='01' AND f2_doc='DEMO-" + id + "' AND f2_serie='DEMO'")
+    }
+  }
   const purchases = await browser.newContext({ baseURL })
   try {
     const orders = await purchases.newPage()

@@ -3,7 +3,7 @@ import {
   ArrowLeft, ArrowRight, ArrowUpRight, CirclePause, CirclePlay, ClipboardList, Columns3,
   GitBranch, GitPullRequest, LayoutList, MessageCircle, Plus, Radio, ShieldCheck, Timer, X,
 } from 'lucide-react'
-import { query } from './api'
+import { download, query } from './api'
 import { areaNames, areas } from './areas'
 import type { Task, TaskDetails, TaskList } from './hubModel'
 import { dateTime, dollars, externalUrl, priorityLabel, stages, statusLabel, statusTone } from './model'
@@ -307,7 +307,11 @@ export function TaskDetail({ id }: { id: string }) {
           </dl>
           {prUrl && <a className="link-button" href={prUrl} target="_blank" rel="noreferrer">Ver PR no GitHub <ArrowUpRight size={15} /></a>}
           {task.status === 'DONE' && <div className="pull-note"><strong>Atualização local</strong><code>git pull --ff-only origin main</code>
-            <p>{task.mode === 'mock' ? 'Aplique o artefato da demo conforme o README e reconstrua o portal.' : 'Reconstrua o portal após atualizar o checkout.'}</p></div>}
+            <p>{task.mode === 'mock' ? 'Aplique o artefato da demo conforme o README e reconstrua o portal.' : 'Reconstrua o portal após atualizar o checkout.'}</p>
+            <button className="button compact" disabled={busy} onClick={() => void action(
+              () => download(api, '/tasks/' + id + '/artifact', task.code + '-artefato.json'), 'Artefato baixado.',
+            )}>Baixar artefato</button>
+          </div>}
         </section>
         {(mayEdit && !stopped || isAdmin(session.role) && ['BLOCKED', 'FAILED', 'MERGE_READY'].includes(task.status)) && <section className="panel content-panel">
           <SectionHead title="Ações" />

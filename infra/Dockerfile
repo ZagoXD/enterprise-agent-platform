@@ -7,7 +7,7 @@ COPY skills/ skills/
 RUN --mount=type=cache,id=enterprise-crates,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=enterprise-target,target=/src/target,sharing=locked \
     cargo build --locked --workspace && mkdir /out && \
-    cp target/debug/enterprise-portal target/debug/enterprise-mcp /out/
+    cp target/debug/enterprise-portal target/debug/enterprise-mcp /out/ && strip /out/*
 
 FROM node:24-alpine AS web
 WORKDIR /src

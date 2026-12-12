@@ -5,7 +5,7 @@
 | `pwsh -File scripts/sandbox.ps1 setup` | Cria .env quando ausente e valida configuração |
 | `pwsh -File scripts/sandbox.ps1 up` | Compila e aguarda os serviços |
 | `pwsh -File scripts/sandbox.ps1 down` | Encerra a pilha com volumes preservados |
-| `pwsh -File scripts/sandbox.ps1 seed` | Repõe documentos/páginas padrão ausentes |
+| `pwsh -File scripts/sandbox.ps1 seed` | Repõe páginas padrão e adiciona fixtures ausentes do ERP |
 | `pwsh -File scripts/sandbox.ps1 demo` | Exibe o roteiro do piloto |
 | `pwsh -File scripts/sandbox.ps1 preflight` | Verifica serviços e integrações habilitadas |
 | `pwsh -File scripts/sandbox.ps1 reset-demo -ConfirmReset` | Apaga volumes do sandbox local e recria os dados |

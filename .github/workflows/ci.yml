@@ -33,19 +33,37 @@ jobs:
           pwsh -NoProfile -File scripts/sandbox.ps1 setup
           echo "HUB_MOCK_QA_FAIL_FIRST=true" >> .env
           pwsh -NoProfile -File scripts/sandbox.ps1 up
-          pwsh -NoProfile -File scripts/sandbox.ps1 test
+          node tests/integration/smoke.mjs > "$RUNNER_TEMP/sandbox-smoke.json"
+          cat "$RUNNER_TEMP/sandbox-smoke.json"
       - name: PostgreSQL contracts
         run: |
           docker compose exec -T postgres createdb -U postgres -O portal hub_ci
           PG_ID=$(docker compose ps -q postgres)
           PG_IP=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$PG_ID")
           export MCP_TEST_DATABASE_URL="postgresql://erp_reader:local_demo@$PG_IP:5432/erp_mock_db"
+          export MCP_TEST_REFERENCE_DATE="$(TZ=America/Sao_Paulo date +%F)"
           export HUB_TEST_DATABASE_URL="postgresql://portal:local_demo@$PG_IP:5432/hub_ci"
           HUB_MOCK_STEP_MS=1 cargo test --locked --workspace -- --ignored
       - run: |
           npx playwright install --with-deps chromium
           npm run test:e2e
         working-directory: portal
+      - name: Rebuild downloaded extensions and verify refresh
+        run: |
+          dashboard=$(jq -r .invoice_task "$RUNNER_TEMP/sandbox-smoke.json")
+          purchases=$(jq -r .purchases_task "$RUNNER_TEMP/sandbox-smoke.json")
+          pwsh -NoProfile -File workers/mock-publish.ps1 -TaskId "$dashboard" -Username comercial.keyuser -OutputDirectory "$RUNNER_TEMP/dashboard"
+          pwsh -NoProfile -File workers/mock-publish.ps1 -TaskId "$purchases" -Username compras.keyuser -OutputDirectory "$RUNNER_TEMP/purchases"
+          work="$RUNNER_TEMP/dashboard/portal-checkout/portal"
+          mkdir -p "$work/src/modules/compras"
+          cp "$RUNNER_TEMP/purchases/portal-checkout/portal/src/modules/compras/agent-feature.json" "$work/src/modules/compras/agent-feature.json"
+          ln -s "$GITHUB_WORKSPACE/portal/node_modules" "$work/node_modules"
+          npm --prefix "$work" run build
+          (cd "$work" && exec node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 4175 --strictPort) &
+          preview=$!
+          trap 'kill "$preview" 2>/dev/null || true' EXIT
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:4175/ready
+          E2E_URL=http://127.0.0.1:4175 E2E_EXTENSIONS=1 E2E_MUTATE_FIXTURE=1 npm --prefix portal run test:e2e -- -g 'renders the dashboard'
       - if: failure()
         run: docker compose logs --tail=100
       - if: always()

@@ -34,7 +34,10 @@ try {
             Write-Output "Portal: http://localhost:$port"
         }
         down { Invoke-Compose down }
-        seed { Invoke-Compose exec -T portal enterprise-portal seed }
+        seed {
+            Invoke-Compose exec -T portal enterprise-portal seed
+            Invoke-Compose exec -T postgres psql -U postgres -d erp_mock_db -v ON_ERROR_STOP=1 -c "SELECT fixture.seed_demo((now() AT TIME ZONE 'America/Sao_Paulo')::date);"
+        }
         test {
             $env:SANDBOX_BASE_URL = "http://localhost:$port"
             & node tests/integration/smoke.mjs

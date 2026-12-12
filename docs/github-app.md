@@ -3,7 +3,7 @@
 1. Em **Settings → Developer settings → GitHub Apps**, crie uma App privada e desative o webhook para a operação por polling.
 2. Conceda **Metadata Read**, **Contents Read & write**, **Pull requests Read & write**, **Checks Read** e **Actions Read**. Instale somente no repositório de demonstração. Copie **App ID** e **Installation ID**.
 3. Salve a chave privada PEM fora da pasta do projeto. Informe o caminho absoluto do host em `GITHUB_PEM_HOST_PATH` no `.env`. Prefira caminho com barras normais no Windows, como `C:/Users/voce/.secrets/sandbox-app.pem`. O processo do contêiner precisa de acesso de leitura ao arquivo.
-4. Configure a main com ruleset ativo que exige PR e o job `verify`, de GitHub Actions, bloqueia force push e exclusão e não concede bypass à App. Habilite squash merge. Confirme que o workflow **Sandbox CI** rodou após o primeiro push humano.
+4. Configure a main com ruleset ativo que exige PR e o job `verify`, de GitHub Actions, com branch atualizada antes do merge. Bloqueie force push e exclusão. Habilite squash merge. Confirme que o workflow **Sandbox CI** rodou após o primeiro push humano.
 5. Preencha os campos da App e rode `up` seguido de `preflight`.
 
 ```dotenv

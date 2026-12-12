@@ -57,6 +57,16 @@ impl Model {
     async fn request(
         &self,
         http: &reqwest::Client,
+        body: Value,
+        deltas: Option<&tokio::sync::mpsc::Sender<String>>,
+    ) -> Result<Value, String> {
+        self.request_at(http, BASE, body, deltas).await
+    }
+
+    async fn request_at(
+        &self,
+        http: &reqwest::Client,
+        endpoint: &str,
         mut body: Value,
         deltas: Option<&tokio::sync::mpsc::Sender<String>>,
     ) -> Result<Value, String> {
@@ -71,7 +81,7 @@ impl Model {
         }
         for attempt in 0..=2 {
             let response = http
-                .post(format!("{BASE}/responses"))
+                .post(format!("{endpoint}/responses"))
                 .bearer_auth(&self.key)
                 .json(&body)
                 .send()
@@ -383,4 +393,61 @@ pub async fn agent(profile: &str, task: Value, skill: &str) -> Result<Value, Str
     data["usage"] = raw["usage"].clone();
     data["actual_micros"] = json!(model.cost(&raw["usage"]));
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[tokio::test]
+    async fn retries_rate_limit_and_server_error_then_streams_response() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let api=Router::new().route("/responses",post(move |Json(data):Json<Value>|{
+            let observed=observed.clone();
+            async move {
+                assert_eq!(data["store"],false);
+                assert_eq!(data["stream"],true);
+                assert_eq!(data["max_output_tokens"],750);
+                match observed.fetch_add(1,Ordering::SeqCst){
+                    0=>StatusCode::TOO_MANY_REQUESTS.into_response(),
+                    1=>StatusCode::BAD_GATEWAY.into_response(),
+                    _=>([("content-type","text/event-stream")],concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Resposta\"}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+                    )).into_response(),
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, api).await.unwrap();
+        });
+        let model = Model {
+            id: "gpt-6-luna".into(),
+            key: "test-token".into(),
+            effort: "none".into(),
+            limit: 750,
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        let response = model
+            .request_at(
+                &models_http().unwrap(),
+                &endpoint,
+                json!({"input":"teste"}),
+                Some(&sender),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response["status"], "completed");
+        assert_eq!(receiver.recv().await.as_deref(), Some("Resposta"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
 }
