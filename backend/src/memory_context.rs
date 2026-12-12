@@ -317,8 +317,20 @@ pub async fn retrieve(
             let passages: Vec<_> = original
                 .iter()
                 .rev()
-                .filter(|line| safe_excerpt(line) && preference_phrase(line).is_none())
-                .map(|line| clipped(line, 320))
+                .filter(|line| safe_excerpt(line))
+                .map(|line| {
+                    if preference_phrase(line).is_some() {
+                        line.split_inclusive(['.', '!', '?', '\n'])
+                            .map(str::trim)
+                            .filter(|part| preference_phrase(part).is_none())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    } else {
+                        line.clone()
+                    }
+                })
+                .filter(|line| !line.is_empty())
+                .map(|line| clipped(&line, 320).to_owned())
                 .collect();
             let compact = summary.as_ref().map(|summary|json!({
                 "objective":summary["objective"],
@@ -353,16 +365,24 @@ pub fn preference_key(body: &str) -> String {
 
 fn preference_phrase(text: &str) -> Option<(&str, bool)> {
     let text = text.trim();
+    let explicit = text
+        .split_inclusive(['.', '!', '?', '\n'])
+        .find_map(|sentence| {
+            let sentence = sentence.trim();
+            let lower = sentence.to_lowercase();
+            ["lembre que ", "lembre-se que "]
+                .into_iter()
+                .find_map(|prefix| lower.starts_with(prefix).then(|| &sentence[prefix.len()..]))
+        });
     let lower = text.to_lowercase();
-    let prefix = ["lembre que ", "lembre-se que ", "prefiro ", "costumo "]
-        .into_iter()
-        .find(|prefix| lower.starts_with(prefix))?;
-    let explicit = prefix.starts_with("lembre");
-    let body = if explicit {
-        text.get(prefix.len()..)?.trim()
-    } else {
+    let body = if let Some(sent) = explicit {
+        sent.trim()
+    } else if lower.starts_with("prefiro ") || lower.starts_with("costumo ") {
         text
+    } else {
+        return None;
     };
+    let body_lower = body.to_lowercase();
     if !(6..=260).contains(&body.chars().count())
         || body.contains('\n')
         || [
@@ -378,11 +398,30 @@ fn preference_phrase(text: &str) -> Option<(&str, bool)> {
             "chave privada",
         ]
         .iter()
-        .any(|value| lower.contains(value))
+        .any(|value| body_lower.contains(value))
     {
         return None;
     }
-    Some((body, explicit))
+    Some((body, explicit.is_some()))
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::preference_phrase;
+
+    #[test]
+    fn recognizes_explicit_memory_in_a_turn_that_also_confirms_a_decision() {
+        assert_eq!(
+            preference_phrase(
+                "Decidimos usar barras. Lembre que prefiro Excel com o período no cabeçalho."
+            ),
+            Some(("prefiro Excel com o período no cabeçalho.", true))
+        );
+        assert!(
+            preference_phrase("Decidimos usar barras. Lembre que minha senha é secreta.").is_none()
+        );
+        assert!(preference_phrase("Combinamos que prefiro uma pizza no gráfico.").is_none());
+    }
 }
 
 pub async fn learn(

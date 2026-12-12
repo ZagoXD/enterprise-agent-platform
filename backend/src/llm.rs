@@ -538,6 +538,15 @@ pub async fn specify_app(task: &Value, catalog: Value) -> Result<Value, String> 
         "input": json!({
             "origin_area":task["area"],"approved_spec":task["spec"],"feedback":task["feedback"],
             "mirror_schema":catalog,"editable_tabs":crate::generated::authoring_tabs(task["area"].as_str().unwrap_or_default()),
+            "runtime_capabilities":{
+                "conditional_branch_comparison":{
+                    "available":true,"dimension":{"column":"branch_id","alias":"filial","grain":"none"},
+                    "widget":{"kind":"bar","category":"filial"},
+                    "derived_response_field":"branch_comparison",
+                    "visible_when":"seleção de duas ou mais filiais",
+                    "manifest_requires_flag":false
+                }
+            },
             "repository":{
                 "portal/extensions/README.md": include_str!("../../portal/extensions/README.md"),
                 "portal/src/modules/GeneratedApps.tsx":memory_context::clipped(include_str!("../../portal/src/modules/GeneratedApps.tsx"),5400),

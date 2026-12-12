@@ -282,8 +282,7 @@ async fn reply(
     let mut reopen_discussion = false;
     if let Some((reference, reason)) = fix_request(text) {
         let last_task: Option<String> = if reference.is_none() && reason.is_some() {
-            sqlx::query_scalar("SELECT metadata#>>'{task,code}' FROM messages WHERE conversation_id=$1 AND metadata#>>'{task,code}' IS NOT NULL ORDER BY id DESC LIMIT 1")
-                .bind(id).fetch_optional(&app.db).await?
+            last_task_code(&app.db, id).await?
         } else {
             None
         };
@@ -302,6 +301,28 @@ async fn reply(
             metadata["task"] = task;
         } else {
             answer = "Informe o código e o motivo. Por exemplo, “Coloque REV-23 em To fix: o total diverge do espelho”.".into();
+        }
+    } else if asks_task_status(normalized) {
+        let reference = task_code(text);
+        let last_task = if reference.is_none() {
+            last_task_code(&app.db, id).await?
+        } else {
+            None
+        };
+        if let Some(reference) = reference.or(last_task.as_deref()) {
+            match hub::chat_task_status(&app.db, &user.actor(area), reference).await {
+                Ok((task, update)) => {
+                    answer = update;
+                    metadata["task"] = task;
+                    metadata["source"] = json!("hub");
+                }
+                Err(err) if matches!(err.0, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => {
+                    answer = "Não encontrei essa tarefa no Development Hub da sua área.".into();
+                }
+                Err(err) => return Err(ApiError(err.0, err.1)),
+            }
+        } else {
+            answer = "Qual é o código da tarefa no Development Hub? Por exemplo, REV-24.".into();
         }
     } else if confirms_proposal(normalized) {
         if user.role == "employee" {
@@ -484,7 +505,6 @@ async fn reply(
         metadata["context_sources"] = json!(retrieved.evidence);
     }
     if metadata["memory_candidate"].is_null()
-        && (words.starts_with("prefiro ") || words.starts_with("costumo "))
         && let Some(entry) = memory_context::learn(&app.db, user.id, area, id, text).await?
     {
         metadata["memory_candidate"] = entry;
@@ -534,6 +554,52 @@ fn stored_metadata(metadata: &Value) -> Value {
 
 const REQUEST_CATALOG_DRAFT: &str = "gerar rascunho do catálogo";
 
+async fn last_task_code(
+    pool: &sqlx::PgPool,
+    conversation: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT metadata#>>'{task,code}' FROM messages WHERE conversation_id=$1 AND metadata#>>'{task,code}' IS NOT NULL ORDER BY id DESC LIMIT 1")
+        .bind(conversation).fetch_optional(pool).await
+}
+
+fn task_code(text: &str) -> Option<&str> {
+    text.split(|character: char| !character.is_ascii_alphanumeric() && character != '-')
+        .find(|word| {
+            word.split_once('-').is_some_and(|(prefix, code)| {
+                ["REV", "COM", "CPS"]
+                    .iter()
+                    .any(|candidate| prefix.eq_ignore_ascii_case(candidate))
+                    && !code.is_empty()
+                    && code.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
+}
+
+fn asks_task_status(words: &str) -> bool {
+    let status = [
+        "status",
+        "andamento",
+        "atualização",
+        "atualizacao",
+        "progresso",
+        "como está",
+        "como esta",
+        "como ficou",
+        "em que pé",
+        "etapa",
+        "terminou",
+        "travou",
+        "concluiu",
+    ];
+    let mentions_task = words.contains("tarefa")
+        || words.contains("development hub")
+        || task_code(words).is_some()
+        || ["alguma atualização", "e ela", "ela "]
+            .iter()
+            .any(|start| words.starts_with(start));
+    mentions_task && status.iter().any(|phrase| words.contains(phrase)) && !requests_draft(words)
+}
+
 fn fix_request(text: &str) -> Option<(Option<&str>, Option<&str>)> {
     let (command, reason) = [" porque ", " pois ", ":"]
         .into_iter()
@@ -555,15 +621,7 @@ fn fix_request(text: &str) -> Option<(Option<&str>, Option<&str>)> {
     {
         return None;
     }
-    let reference = command
-        .split(|character: char| !character.is_ascii_alphanumeric() && character != '-')
-        .find(|word| {
-            word.split_once('-').is_some_and(|(prefix, code)| {
-                matches!(prefix.to_ascii_uppercase().as_str(), "REV" | "DEV" | "REQ")
-                    && !code.is_empty()
-                    && code.bytes().all(|byte| byte.is_ascii_digit())
-            })
-        });
+    let reference = task_code(command);
     Some((
         reference,
         (!reason.trim().is_empty()).then_some(reason.trim()),
@@ -879,6 +937,21 @@ fn build_context(
 #[cfg(test)]
 mod proposal_tests {
     use super::*;
+
+    #[test]
+    fn routes_development_status_questions_without_treating_invoice_status_as_a_task() {
+        assert!(asks_task_status(
+            "alguma atualização dessa tarefa que criamos?"
+        ));
+        assert!(asks_task_status("em que pé está a rev-24?"));
+        assert!(asks_task_status("ela só travou"));
+        assert!(!asks_task_status("qual é o status das notas da filial?"));
+        assert!(!asks_task_status(
+            "pode atualizar a proposta da tarefa com status das notas?"
+        ));
+        assert_eq!(task_code("Andamento da REV-24?"), Some("REV-24"));
+        assert_eq!(task_code("Como está a CPS-8?"), Some("CPS-8"));
+    }
 
     #[test]
     fn drafting_requires_an_explicit_request() {

@@ -672,6 +672,66 @@ async fn request_task(pool: &PgPool, actor: &Actor, id: Uuid) -> Result<Value, H
     Ok(visible(task, actor))
 }
 
+pub async fn chat_task_status(
+    pool: &PgPool,
+    actor: &Actor,
+    code: &str,
+) -> Result<(Value, String), HubError> {
+    let id = sqlx::query_scalar::<_, Uuid>("SELECT id FROM tasks WHERE code=$1")
+        .bind(code.to_ascii_uppercase())
+        .fetch_one(pool)
+        .await?;
+    let task = request_task(pool, actor, id).await?;
+    let event = sqlx::query_scalar::<_, Value>(
+        "SELECT jsonb_build_object('reason',reason,'review',details#>>'{review,summary}')
+         FROM task_events WHERE task_id=$1 AND status=$2 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(status(&task))
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or_default();
+    let stage = if task["dispatch_held"] == true {
+        "Suspensa pela administração"
+    } else {
+        match status(&task) {
+            "DRAFT" => "Rascunho",
+            "BACKLOG" => "Backlog · aguardando triagem da TI",
+            "SPEC_QUEUED" => "Na fila de especificação",
+            "SPECIFYING" => "Em especificação técnica",
+            "READY" => "Pronta para o Dev",
+            "PLANNING" => "Em planejamento",
+            "DEVELOPING" => "Em desenvolvimento",
+            "QA_QUEUED" => "Na fila de QA",
+            "QA_REVIEW" => "Em validação de QA",
+            "CHANGES_REQUESTED" => "To fix",
+            "PR_OPEN" => "Em preparação para publicação",
+            "CI_RUNNING" => "Aguardando os checks do PR",
+            "MERGE_READY" => "Pronta para integrar",
+            "MERGING" => "Integrando",
+            "DONE" => "Concluída",
+            "BLOCKED" => "Bloqueada",
+            "FAILED" => "Falhou",
+            "CANCELLED" => "Cancelada",
+            _ => "Etapa indisponível",
+        }
+    };
+    let mut answer = format!("{} · {stage}.", task["code"].as_str().ok_or(INVALID)?);
+    if let Some(reason) = event["reason"].as_str() {
+        answer.push_str("\n\nÚltimo registro no Development Hub — ");
+        answer.push_str(reason);
+        answer.push('.');
+        if let Some(review) = event["review"].as_str().filter(|value| !value.is_empty()) {
+            answer.push_str("\n\nParecer registrado — ");
+            answer.push_str(review);
+        }
+    }
+    Ok((
+        json!({"id":task["id"],"code":task["code"],"title":task["title"],"status":task["status"],"kind":task["kind"]}),
+        answer,
+    ))
+}
+
 async fn fetch_events(pool: &PgPool, id: Uuid, after: i64) -> Result<Vec<Value>, sqlx::Error> {
     sqlx::query_scalar(&format!(
         "SELECT {EVENT_PROJECTION} FROM task_events e WHERE task_id=$1 AND id>$2 ORDER BY id LIMIT 250"

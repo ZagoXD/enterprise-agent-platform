@@ -112,6 +112,10 @@ test('sends Comercial and Compras proposals in separate sessions and observes mo
     expect(dashboardId).not.toEqual(exportId)
     expect((await page.request.get('/api/tasks/' + exportId)).status()).toBe(403)
 
+    await message(page, 'Alguma atualização dessa tarefa que criamos?')
+    await expect(page.getByRole('log').getByText(/Último registro no Development Hub/)).toBeVisible()
+    await expect(page.getByRole('log').getByText('Consulta ao ERP', { exact: true })).toHaveCount(0)
+
     await page.getByRole('link', { name: /Abrir tarefa/ }).last().click()
     await expect(page.getByRole('heading', { name: 'Dashboard de notas fiscais' })).toBeVisible()
     await expect(page.getByRole('heading', { name: 'Linha do tempo' })).toBeVisible()
