@@ -1,3 +1,5 @@
+import { ApiError } from './api.ts'
+
 export type Draft = {
   id?: string
   title: string
@@ -33,7 +35,10 @@ export async function readChat(response: Response, onDelta: (text: string) => vo
     if (!payload) return
     if (type === 'delta') onDelta((JSON.parse(payload) as { text: string }).text)
     if (type === 'result') result = JSON.parse(payload) as ChatResult
-    if (type === 'error') throw new Error('Chat event failure')
+    if (type === 'error') {
+      const error = JSON.parse(payload) as { status?: number; message?: string }
+      throw new ApiError(error.status ?? 500, error.message ?? 'O assistente não pôde responder.')
+    }
   }
   try {
     for (;;) {

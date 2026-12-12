@@ -95,7 +95,11 @@ export function Hub() {
     event.preventDefault()
     const fields = new FormData(event.currentTarget)
     const filters = Object.fromEntries([...fields].map(([key, value]) => [key, String(value)]))
-    setFilters({ ...filters, requester_id: filters.requester_id ? session.id : undefined })
+    setFilters({
+      ...filters,
+      requester_id: filters.requester_id ? session.id : undefined,
+      max_cost: filters.max_cost ? String(Math.round(Number(filters.max_cost) * 100)) : undefined,
+    })
   }
 
   return <>
@@ -321,8 +325,9 @@ export function TaskDetail({ id }: { id: string }) {
   </>
 }
 
-type Worker = { id?: string; worker_id?: string; kind?: string; profile?: string; status?: string; heartbeat_at?: string; last_heartbeat?: string }
-type WorkerData = { workers: Worker[]; jobs: unknown; control: { paused: boolean; publishing_paused: boolean } }
+type Worker = { id: string; kind: string; online: boolean; last_seen: string; task_id?: string }
+type WorkerUsage = { area: string; profile: string; actual_cents: number | null; reserved_cents: number; unpriced_runs: number }
+type WorkerData = { workers: Worker[]; jobs: Array<{ kind: string; state: string; count: number }>; usage: WorkerUsage[]; control: { paused: boolean; publishing_paused: boolean } }
 
 export function Workers() {
   const { api } = useWorkspace()
@@ -342,7 +347,11 @@ export function Workers() {
     setError(undefined)
     setNotice('')
     try {
-      await api.json('/admin/orchestration', 'PATCH', { ...workers.data.control, ...change, reason })
+      await api.json('/admin/orchestration', 'PATCH', {
+        paused: change?.paused ?? workers.data.control.paused,
+        publishing_paused: change?.publishing_paused ?? workers.data.control.publishing_paused,
+        reason,
+      })
       setNotice('Controle atualizado.')
       setChange(undefined)
       workers.reload()
@@ -366,10 +375,20 @@ export function Workers() {
         {Array.isArray(workers.data.workers) && workers.data.workers.length ? <DataTable
           columns={['Worker', 'Perfil', 'Estado', 'Último heartbeat']}
           rows={workers.data.workers.map((worker) => [
-            worker.worker_id ?? worker.id, worker.kind ?? worker.profile, worker.status ?? '—',
-            worker.heartbeat_at || worker.last_heartbeat ? dateTime((worker.heartbeat_at || worker.last_heartbeat)!) : '—',
+            worker.id, worker.kind.toUpperCase(),
+            <Badge tone={worker.online ? (worker.task_id ? 'purple' : 'green') : 'slate'}>
+              {worker.online ? (worker.task_id ? 'Em execução' : 'Disponível') : 'Offline'}
+            </Badge>,
+            worker.last_seen ? dateTime(worker.last_seen) : '—',
           ])} /> : <Empty title="Sem workers registrados" icon={Radio} />}
-        {workers.data.jobs != null && <details className="detail-block"><summary>Resumo de jobs</summary><pre className="event-code">{JSON.stringify(workers.data.jobs, null, 2)}</pre></details>}
+        {workers.data.jobs?.length > 0 && <details className="detail-block"><summary>Resumo de jobs</summary>
+          <DataTable columns={['Perfil', 'Estado', 'Total']} rows={workers.data.jobs.map((job) => [job.kind.toUpperCase(), job.state, job.count])} />
+        </details>}
+        {workers.data.usage?.length > 0 && <details className="detail-block"><summary>Consumo dos agentes neste mês</summary>
+          <DataTable columns={['Área', 'Perfil', 'Apurado', 'Reservado', 'Sem preço']} rows={workers.data.usage.map((item) => [
+            areaNames[item.area] ?? item.area, item.profile, item.actual_cents !== null ? dollars(item.actual_cents) : 'Pendente', dollars(item.reserved_cents), item.unpriced_runs,
+          ])} />
+        </details>}
       </section>
       <section className="panel content-panel">
         <SectionHead title="Controles operacionais" />

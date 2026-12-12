@@ -103,7 +103,7 @@ export function Memory() {
     <section className="panel content-panel">
       <SectionHead title={editing ? 'Editar preferência' : 'Sugerir preferência'} description={editing ? undefined : 'Exemplo de preferência: prefiro gráficos diários.'} />
       <form className="inline-form" key={editing?.id ?? 'new'} onSubmit={save}>
-        <input name="body" className="grow" aria-label="Preferência" placeholder="Digite uma preferência de trabalho…" required maxLength={500} defaultValue={editing?.body} />
+        <input name="body" className="grow" aria-label="Preferência" placeholder="Digite uma preferência de trabalho…" required maxLength={300} defaultValue={editing?.body} />
         <button type="submit" className="button primary" disabled={busy}>{editing ? <Pencil size={16} /> : <Plus size={16} />}{editing ? 'Salvar' : 'Sugerir'}</button>
         {editing && <button type="button" className="button" onClick={() => setEditing(null)}>Cancelar edição</button>}
       </form>
@@ -170,7 +170,10 @@ export function Files() {
     void action(async () => {
       await api.request('/files' + query({ area }), {
         method: 'POST', body: file,
-        headers: { 'Content-Type': file.type || 'application/octet-stream', 'X-Filename': encodeURIComponent(file.name) },
+        headers: {
+          'Content-Type': file.type || 'application/octet-stream',
+          'X-Filename': file.name.normalize('NFKD').replace(/[^\w. -]/g, '_'),
+        },
       })
       form.reset()
     }, 'Arquivo armazenado.', true)
@@ -179,7 +182,7 @@ export function Files() {
   return <section className="panel content-panel">
     <SectionHead title="Arquivos da área" description="Consulte arquivos registrados para este setor." />
     {canDevelop(session.role) && <form className="inline-form upload-form" onSubmit={upload}>
-      <label className="grow">Selecionar arquivo<input type="file" name="file" accept=".csv,.xlsx,.txt,.pdf" required /></label>
+      <label className="grow">Selecionar arquivo<input type="file" name="file" accept=".csv,.xlsx" required /></label>
       <button className="button primary" type="submit" disabled={busy}><FilePlus2 size={16} />Enviar arquivo</button>
     </form>}
     {error !== undefined && <ErrorBox error={error} />}

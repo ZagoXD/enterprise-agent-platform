@@ -52,7 +52,9 @@ impl IntoResponse for ApiError {
 }
 impl From<sqlx::Error> for ApiError {
     fn from(error: sqlx::Error) -> Self {
-        let code = error.as_database_error().and_then(sqlx::error::DatabaseError::code);
+        let code = error
+            .as_database_error()
+            .and_then(sqlx::error::DatabaseError::code);
         tracing::error!(database_code = ?code, "falha no banco do portal");
         Self(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -101,6 +103,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if config("APP_ENV", "local") != "local" {
         return Err("Este sandbox exige APP_ENV=local".into());
+    }
+    if process == "worker-ready" {
+        let profile = env::args().nth(2).ok_or("informe o perfil do worker")?;
+        let recent: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM worker_slots WHERE kind=$1 AND last_seen>now()-interval '45 seconds')")
+            .bind(profile).fetch_one(&app.db).await?;
+        return if recent {
+            Ok(())
+        } else {
+            Err("Worker indisponível".into())
+        };
     }
     sqlx::migrate!().run(&app.db).await?;
     match process.as_str() {

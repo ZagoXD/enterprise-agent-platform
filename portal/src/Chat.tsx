@@ -54,7 +54,9 @@ function Message({ message, action }: { message: ChatMessage; action?: () => voi
   return <div className={'message' + (own ? ' user-message' : '')}>
     {!own && <div className="bot-avatar"><Bot size={17} /></div>}
     <div className="message-body">
-      {message.text && <div className="bubble">{message.text}</div>}
+      {message.text && <div className="bubble">{message.text.split(/(\*\*[^*]+\*\*)/g).map((part, index) =>
+        part.startsWith('**') && part.endsWith('**') ? <strong key={index}>{part.slice(2, -2)}</strong> : part,
+      )}</div>}
       {message.tool && <ToolCard tool={message.tool} />}
       {message.draft && <DraftCard draft={message.draft} approve={() => action?.()} disabled={!action} />}
       {message.task?.id && <a className="task-link" href={'#/hub/' + message.task.id}><GitPullRequest size={16} />Abrir tarefa {message.task.code ?? ''}</a>}

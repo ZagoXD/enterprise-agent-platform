@@ -1,0 +1,202 @@
+import { expect, test, type BrowserContext, type Page } from '@playwright/test'
+import { dateKey } from '../../src/model'
+
+const demoPassword = 'SandboxDemo!2026'
+const apiScope = '/api/me'
+
+async function signIn(page: Page, username: string) {
+  await page.goto('/')
+  await page.getByLabel('Usuário').fill(username)
+  await page.getByLabel('Senha').fill(demoPassword)
+  await page.getByRole('button', { name: 'Entrar no portal' }).click()
+  await expect(page.getByRole('navigation', { name: 'Áreas autorizadas' })).toBeVisible()
+  const response = await page.request.get(apiScope)
+  expect(response.ok()).toBeTruthy()
+  return await response.json() as { csrf: string; mode: { github: string } }
+}
+
+async function newChat(page: Page, area: string) {
+  await page.goto('/#/chat/' + area)
+  await page.getByRole('button', { name: 'Nova conversa' }).click()
+}
+
+async function message(page: Page, text: string) {
+  await page.getByRole('textbox', { name: 'Mensagem para o assistente' }).fill(text)
+  await page.getByRole('button', { name: 'Enviar mensagem' }).click()
+}
+
+async function propose(page: Page, text: string) {
+  await message(page, text)
+  const approval = page.getByRole('button', { name: 'Confirmar e colocar na fila' })
+  await expect(approval).toBeEnabled()
+  await approval.click()
+  const link = page.getByRole('link', { name: /Abrir tarefa/ }).last()
+  await expect(link).toBeVisible()
+  return (await link.getAttribute('href'))!.split('/').at(-1)!
+}
+
+test('consults real MCP from the browser and enforces area, branch and CSRF independently', async ({ page }) => {
+  const session = await signIn(page, 'comercial.keyuser')
+  const nav = page.getByRole('navigation', { name: 'Áreas autorizadas' })
+  await expect(nav.getByRole('link', { name: 'Comercial' })).toBeVisible()
+  await expect(nav.getByRole('link', { name: 'RH', exact: true })).toHaveCount(0)
+
+  const today = dateKey()
+  const filters = { area: 'comercial', branch_id: '01', date_from: today, date_to: today }
+  const result = await page.request.post('/api/erp/count_invoices', { data: filters, headers: { 'X-CSRF-Token': session.csrf } })
+  expect(result.ok()).toBeTruthy()
+  const count = (await result.json()).count
+  expect(count).toBeGreaterThan(0)
+  expect((await page.request.post('/api/erp/count_invoices', { data: filters })).status()).toBe(403)
+
+  await newChat(page, 'comercial')
+  await message(page, 'Quantas notas fiscais foram emitidas hoje na filial 01?')
+  await expect(page.getByRole('log').getByText(new RegExp(count + ' notas fiscais válidas'))).toBeVisible()
+  await expect(page.getByRole('log').getByText('MCP', { exact: true })).toBeVisible()
+  await expect(page.getByRole('log').getByText(/Fonte SF2/)).toBeVisible()
+
+  await message(page, 'Quantas notas fiscais foram emitidas hoje na filial 02?')
+  await expect(page.getByRole('alert')).toBeVisible()
+  const denied = await page.request.post('/api/erp/count_invoices', {
+    data: { ...filters, branch_id: '02' }, headers: { 'X-CSRF-Token': session.csrf },
+  })
+  expect(denied.status()).toBe(403)
+  await page.goto('/#/area/rh')
+  await expect(page.getByText('Acesso restrito', { exact: true })).toBeVisible()
+  expect((await page.request.get('/api/areas/rh')).status()).toBe(403)
+})
+
+test('sends Comercial and Compras proposals in separate sessions and observes mock integration', async ({ page, browser, baseURL }) => {
+  test.setTimeout(110_000)
+  const commercial = await signIn(page, 'comercial.keyuser')
+  test.skip(commercial.mode.github !== 'mock', 'Fluxo de integração simulado')
+  const contexts: BrowserContext[] = []
+  try {
+    const purchasesContext = await browser.newContext({ baseURL })
+    const adminContext = await browser.newContext({ baseURL })
+    contexts.push(purchasesContext, adminContext)
+    const purchasesPage = await purchasesContext.newPage()
+    const adminPage = await adminContext.newPage()
+    const [, admin] = await Promise.all([signIn(purchasesPage, 'compras.keyuser'), signIn(adminPage, 'ti.admin')])
+    await Promise.all([newChat(page, 'comercial'), newChat(purchasesPage, 'compras')])
+    const [dashboardId, exportId] = await Promise.all([
+      propose(page, 'Quero um dashboard das notas fiscais em tempo real com filtro de filial, total e gráfico diário.'),
+      propose(purchasesPage, 'Quero exportar os pedidos de compra para Excel.'),
+    ])
+    expect(dashboardId).not.toEqual(exportId)
+    expect((await page.request.get('/api/tasks/' + exportId)).status()).toBe(403)
+
+    await page.getByRole('link', { name: /Abrir tarefa/ }).last().click()
+    await expect(page.getByRole('heading', { name: 'Dashboard de notas fiscais' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Linha do tempo' })).toBeVisible()
+
+    for (const id of [dashboardId, exportId]) {
+      await expect.poll(async () => {
+        const result = await adminPage.request.get('/api/tasks/' + id)
+        if (!result.ok()) return 'GET failure ' + result.status()
+        const { task } = await result.json()
+        if (!['MERGE_READY', 'DONE'].includes(task.status)) return task.status
+        if (task.status === 'MERGE_READY') {
+          const approval = await adminPage.request.post('/api/tasks/' + id + '/approve', {
+            data: { reason: 'Confirmação do teste de navegador em modo mock.' },
+            headers: { 'X-CSRF-Token': admin.csrf },
+          })
+          if (!approval.ok() && approval.status() !== 409) return 'approval failure ' + approval.status()
+        }
+        return task.status
+      }, { timeout: 70_000 }).toBe('DONE')
+      const detail = await (await adminPage.request.get('/api/tasks/' + id)).json()
+      expect(detail.events.filter((event: { status: string; from_status: string }) =>
+        event.from_status === 'DRAFT' && event.status === 'READY')).toHaveLength(1)
+      expect(detail.events.map((event: { status: string }) => event.status)).toEqual(expect.arrayContaining(['DEVELOPING', 'QA_REVIEW', 'PR_OPEN', 'CI_RUNNING', 'DONE']))
+      expect(detail.task.mode).toBe('mock')
+      expect(detail.task.merged_sha).toBeTruthy()
+      expect((await adminPage.request.get('/api/tasks/' + id + '/artifact')).ok()).toBeTruthy()
+    }
+
+    await expect(page.getByRole('heading', { name: 'Dashboard de notas fiscais' })).toBeVisible()
+    await expect(page.getByText('Atualização local', { exact: true })).toBeVisible({ timeout: 15000 })
+    await adminPage.goto('/#/hub')
+    await expect(adminPage.getByRole('heading', { name: 'Development Hub', exact: true })).toBeVisible()
+    await adminPage.getByRole('button', { name: 'Lista', exact: true }).click()
+    await expect(adminPage.getByRole('link', { name: /Dashboard de notas fiscais/ }).first()).toBeVisible()
+    await expect(adminPage.getByRole('link', { name: /Exportação Excel de pedidos/ }).first()).toBeVisible()
+  } finally {
+    await Promise.all(contexts.map((context) => context.close()))
+  }
+})
+
+test('confirms a memory, persists it across reload and authorizes private file actions', async ({ page, browser, baseURL }) => {
+  const unique = Date.now()
+  await signIn(page, 'comercial.keyuser')
+  await page.goto('/#/memory')
+  const preference = 'Preferência E2E ' + unique
+  await page.getByRole('textbox', { name: 'Preferência' }).fill(preference)
+  await page.getByRole('button', { name: 'Sugerir', exact: true }).click()
+  const entry = page.locator('article').filter({ hasText: preference })
+  await expect(entry).toBeVisible()
+  await entry.getByRole('button', { name: 'Confirmar', exact: true }).click()
+  await expect(entry.getByText('Confirmada', { exact: true })).toBeVisible()
+  await page.reload()
+  await expect(entry.getByText('Confirmada', { exact: true })).toBeVisible()
+  await entry.getByRole('button', { name: 'Excluir memória' }).click()
+  await entry.getByRole('button', { name: 'Confirmar exclusão' }).click()
+  await expect(entry).toHaveCount(0)
+
+  await page.goto('/#/area/comercial/files')
+  const filename = 'portal-e2e-' + unique + '.csv'
+  await page.getByLabel('Selecionar arquivo').setInputFiles({ name: filename, mimeType: 'text/csv', buffer: Buffer.from('item,total\nDemo,15\n') })
+  const uploaded = page.waitForResponse((response) => response.url().includes('/api/files?') && response.request().method() === 'POST')
+  await page.getByRole('button', { name: 'Enviar arquivo' }).click()
+  const response = await uploaded
+  expect(response.ok()).toBeTruthy()
+  const { id } = await response.json()
+  const row = page.getByRole('row', { name: new RegExp(filename) })
+  await expect(row).toBeVisible()
+  const download = page.waitForEvent('download')
+  await row.getByRole('button', { name: 'Baixar' }).click()
+  expect((await download).suggestedFilename()).toBe(filename)
+
+  const other = await browser.newContext({ baseURL })
+  try {
+    const rh = await other.newPage()
+    await signIn(rh, 'rh.keyuser')
+    const forbidden = await rh.request.get('/api/files/' + id)
+    expect([403, 404]).toContain(forbidden.status())
+  } finally {
+    await other.close()
+  }
+
+  await row.getByRole('button', { name: 'Remover ' + filename }).click()
+  await row.getByRole('button', { name: 'Confirmar exclusão' }).click()
+  await expect(row).toHaveCount(0)
+})
+
+test('renders the dashboard and exports Excel after rebuilding with both approved artifacts', async ({ page, browser, baseURL }) => {
+  test.skip(process.env.E2E_EXTENSIONS !== '1', 'Exige rebuild do portal com os dois artefatos aprovados.')
+  const commercial = await signIn(page, 'comercial.keyuser')
+  await page.goto('/#/area/comercial/dashboard')
+  await expect(page.getByRole('link', { name: 'Dashboard de notas', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Emissões por dia' })).toBeVisible()
+  await expect(page.getByText('Atualiza a cada 30s')).toBeVisible()
+  const filters = await page.locator('.filterbar').evaluate((element) =>
+    Object.fromEntries(new FormData(element as HTMLFormElement)),
+  )
+  const snapshot = await (await page.request.post('/api/erp/invoice_summary', {
+    data: { area: 'comercial', ...filters }, headers: { 'X-CSRF-Token': commercial.csrf },
+  })).json()
+  await expect(page.locator('.stat').filter({ hasText: 'Notas emitidas' }).locator('strong')).toHaveText(
+    new Intl.NumberFormat('pt-BR').format(snapshot.count),
+  )
+  const purchases = await browser.newContext({ baseURL })
+  try {
+    const orders = await purchases.newPage()
+    await signIn(orders, 'compras.keyuser')
+    await orders.goto('/#/area/compras/orders')
+    const download = orders.waitForEvent('download')
+    await orders.getByRole('button', { name: 'Exportar Excel' }).click()
+    expect((await download).suggestedFilename()).toMatch(/\.xlsx$/)
+  } finally {
+    await purchases.close()
+  }
+})

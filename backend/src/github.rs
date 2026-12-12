@@ -156,6 +156,7 @@ impl Gateway {
         let rules = self.get(&format!("/rules/branches/{}", self.base)).await?;
         let has_checks = rules.as_array().into_iter().flatten().any(|rule| {
             rule["type"] == "required_status_checks"
+                && rule["parameters"]["strict_required_status_checks_policy"] == true
                 && rule["parameters"]["required_status_checks"]
                     .as_array()
                     .into_iter()
@@ -441,8 +442,9 @@ async fn verify_commit(
         return Ok(false);
     }
     let file = gateway.get(&format!("/contents/{path}?ref={head}")).await?;
+    let tree = sha(&commit["commit"]["tree"], "sha")?;
     let mode = gateway
-        .get(&format!("/git/trees/{head}?recursive=1"))
+        .get(&format!("/git/trees/{tree}?recursive=1"))
         .await?;
     let regular = mode["tree"]
         .as_array()

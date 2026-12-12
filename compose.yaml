@@ -1,10 +1,6 @@
 name: enterprise-agent-platform
 x-core: &core
   image: enterprise-agent-core:local
-  build:
-    context: .
-    dockerfile: infra/Dockerfile
-    target: core
   restart: unless-stopped
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
@@ -70,6 +66,10 @@ services:
       retries: 30
   mcp:
     <<: *core
+    build:
+      context: .
+      dockerfile: infra/Dockerfile
+      target: core
     entrypoint: [enterprise-mcp]
     healthcheck:
       test: [CMD, curl, -fsS, http://localhost:8090/ready]
@@ -120,11 +120,21 @@ services:
     command: [worker, dev]
     environment: *agent
     depends_on: *after-portal
+    healthcheck:
+      test: [CMD, enterprise-portal, worker-ready, dev]
+      interval: 10s
+      timeout: 5s
+      retries: 6
   qa:
     <<: *core
     command: [worker, qa]
     environment: *agent
     depends_on: *after-portal
+    healthcheck:
+      test: [CMD, enterprise-portal, worker-ready, qa]
+      interval: 10s
+      timeout: 5s
+      retries: 6
   gateway:
     <<: *core
     command: [worker, ci]
@@ -133,11 +143,21 @@ services:
       HUB_MOCK_CI_FAIL: ${HUB_MOCK_CI_FAIL:-false}
       HUB_MOCK_STEP_MS: ${HUB_MOCK_STEP_MS:-1200}
     depends_on: *after-portal
+    healthcheck:
+      test: [CMD, enterprise-portal, worker-ready, ci]
+      interval: 10s
+      timeout: 5s
+      retries: 6
   merge:
     <<: *core
     command: [worker, merge]
     environment: *github
     depends_on: *after-portal
+    healthcheck:
+      test: [CMD, enterprise-portal, worker-ready, merge]
+      interval: 10s
+      timeout: 5s
+      retries: 6
 volumes:
   postgres-data:
   uploads:

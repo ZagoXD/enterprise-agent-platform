@@ -34,6 +34,14 @@ jobs:
           echo "HUB_MOCK_QA_FAIL_FIRST=true" >> .env
           pwsh -NoProfile -File scripts/sandbox.ps1 up
           pwsh -NoProfile -File scripts/sandbox.ps1 test
+      - name: PostgreSQL contracts
+        run: |
+          docker compose exec -T postgres createdb -U postgres -O portal hub_ci
+          PG_ID=$(docker compose ps -q postgres)
+          PG_IP=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$PG_ID")
+          export MCP_TEST_DATABASE_URL="postgresql://erp_reader:local_demo@$PG_IP:5432/erp_mock_db"
+          export HUB_TEST_DATABASE_URL="postgresql://portal:local_demo@$PG_IP:5432/hub_ci"
+          HUB_MOCK_STEP_MS=1 cargo test --locked --workspace -- --ignored
       - run: |
           npx playwright install --with-deps chromium
           npm run test:e2e
