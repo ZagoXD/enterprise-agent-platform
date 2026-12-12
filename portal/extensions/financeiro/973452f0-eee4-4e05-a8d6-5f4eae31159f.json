@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "area": "financeiro",
+  "task_id": "973452f0-eee4-4e05-a8d6-5f4eae31159f",
+  "app": {
+    "title": "Notas fiscais",
+    "default_days": 7,
+    "refresh_seconds": 0,
+    "widgets": [
+      {
+        "kind": "table",
+        "title": "Notas fiscais",
+        "dataset": "notas_fiscais",
+        "category": "",
+        "value": "total_cents",
+        "format": "brl"
+      }
+    ],
+    "datasets": [
+      {
+        "id": "notas_fiscais",
+        "query": {
+          "table": "invoices",
+          "dimensions": [
+            {
+              "column": "document",
+              "alias": "document",
+              "grain": "none"
+            },
+            {
+              "column": "series",
+              "alias": "series",
+              "grain": "none"
+            },
+            {
+              "column": "branch_id",
+              "alias": "branch_id",
+              "grain": "none"
+            },
+            {
+              "column": "issued_on",
+              "alias": "issued_on",
+              "grain": "none"
+            },
+            {
+              "column": "customer_name",
+              "alias": "customer_name",
+              "grain": "none"
+            },
+            {
+              "column": "status",
+              "alias": "status",
+              "grain": "none"
+            },
+            {
+              "column": "total_cents",
+              "alias": "total_cents",
+              "grain": "none"
+            }
+          ],
+          "measures": [],
+          "filters": [],
+          "order_by": [
+            {
+              "alias": "issued_on",
+              "direction": "desc"
+            },
+            {
+              "alias": "branch_id",
+              "direction": "asc"
+            },
+            {
+              "alias": "document",
+              "direction": "asc"
+            },
+            {
+              "alias": "series",
+              "direction": "asc"
+            }
+          ]
+        }
+      }
+    ],
+    "features": [
+      "invoice_pdf"
+    ]
+  },
+  "sql": [
+    "SELECT to_jsonb(result) FROM (SELECT \"document\" AS \"document\", \"series\" AS \"series\", \"branch_id\" AS \"branch_id\", \"issued_on\" AS \"issued_on\", \"customer_name\" AS \"customer_name\", \"status\" AS \"status\", \"total_cents\" AS \"total_cents\" FROM data_app.\"invoices\" WHERE \"branch_id\" = ANY($1) AND \"issued_on\" BETWEEN $2 AND $3 ORDER BY \"issued_on\" DESC, \"branch_id\" ASC, \"document\" ASC, \"series\" ASC, \"customer_name\", \"status\", \"total_cents\" LIMIT 500) AS result"
+  ]
+}
