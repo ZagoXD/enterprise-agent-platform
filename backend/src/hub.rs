@@ -708,6 +708,9 @@ pub async fn chat_task_status(
             "PR_OPEN" => "Em preparação para publicação",
             "CI_RUNNING" => "Aguardando os checks do PR",
             "MERGE_READY" => "Pronta para integrar",
+            "MERGING" if task["merged_sha"].is_string() => {
+                "Integrada no GitHub · aguardando validação da main"
+            }
             "MERGING" => "Integrando",
             "DONE" => "Concluída",
             "BLOCKED" => "Bloqueada",
@@ -1876,7 +1879,10 @@ async fn execute(pool: &PgPool, claim: &Claimed) -> Step {
                         },
                         _ => Step::Transient,
                     },
-                    Err(_) => Step::Transient,
+                    Err(error) => {
+                        tracing::warn!(task_id=%claim.id, profile=%claim.profile, %error, "Falha na etapa GitHub");
+                        Step::Transient
+                    }
                 };
             }
             if claim.profile == "ci" {
@@ -2285,6 +2291,21 @@ async fn finish(pool: &PgPool, claim: &Claimed, step: Step) -> Result<(), HubErr
         }
         Step::Poll(result) => {
             github_metadata(&mut tx, id, &result).await?;
+            if claim.profile == "merge"
+                && task["merged_sha"].is_null()
+                && result["merged_sha"].is_string()
+            {
+                event(
+                    &mut tx,
+                    id,
+                    None,
+                    Some(current),
+                    current,
+                    "PR integrado; aguardando check da main",
+                    json!({"sha":result["merged_sha"]}),
+                )
+                .await?;
+            }
             let interval = env_limit("GITHUB_POLL_INTERVAL_SECONDS", 15, 300);
             close_job(&mut tx, claim, &result, Some(interval), true).await?;
         }
@@ -2392,6 +2413,11 @@ async fn finish(pool: &PgPool, claim: &Claimed, step: Step) -> Result<(), HubErr
                 // Merge can have taken effect before the connection failed; poll for reconciliation.
                 let delay = (1_i32 << claim.attempts.clamp(1, 5))
                     + i32::from(Uuid::new_v4().as_bytes()[0] % 3);
+                let delay = if claim.profile == "merge" {
+                    delay.max(env_limit("GITHUB_POLL_INTERVAL_SECONDS", 15, 300))
+                } else {
+                    delay
+                };
                 close_job(
                     &mut tx,
                     claim,

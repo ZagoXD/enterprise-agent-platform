@@ -144,13 +144,41 @@ impl Gateway {
     async fn get(&self, path: &str) -> Result<Value, String> {
         let (status, data) = self.call(Method::GET, path, None).await?;
         if !status.is_success() {
-            return Err(format!("GitHub retornou HTTP {}.", status.as_u16()));
+            return Err(format!(
+                "GitHub retornou HTTP {} em {path}.",
+                status.as_u16()
+            ));
         }
         Ok(data)
     }
 
     async fn branch(&self) -> Result<Value, String> {
         self.get(&format!("/branches/{}", self.base)).await
+    }
+
+    async fn merged_commit(&self, number: u64, pr: &Value) -> Result<String, String> {
+        if let Ok(value) = sha(pr, "merge_commit_sha") {
+            return Ok(value.to_owned());
+        }
+        // The current API version reports the commit on the GitHub-generated merge event.
+        for page in 1..=10 {
+            let events = self
+                .get(&format!("/issues/{number}/events?per_page=100&page={page}"))
+                .await?;
+            let events = events.as_array().ok_or("Eventos do PR inválidos.")?;
+            if let Some(commit) = events
+                .iter()
+                .rev()
+                .filter(|event| event["event"] == "merged")
+                .find_map(|event| sha(event, "commit_id").ok())
+            {
+                return Ok(commit.to_owned());
+            }
+            if events.len() < 100 {
+                break;
+            }
+        }
+        Err("Evento GitHub de integração ainda indisponível.".into())
     }
 
     async fn protection(&self) -> Result<bool, String> {
@@ -234,7 +262,7 @@ fn sha<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value[key]
         .as_str()
         .filter(|sha| valid_sha(sha))
-        .ok_or_else(|| "SHA GitHub inválido.".to_owned())
+        .ok_or_else(|| format!("SHA GitHub inválido ou ausente em {key}."))
 }
 
 fn approved(task: &Value) -> Option<(&str, &str, &str)> {
@@ -596,7 +624,7 @@ async fn merge(
         return Ok(blocked("PR divergiu da avaliação."));
     }
     let merged = if pr["merged"] == true {
-        sha(&pr, "merge_commit_sha")?.to_owned()
+        gateway.merged_commit(number, &pr).await?
     } else {
         if !gateway.protection().await? || pr["state"] != "open" || pr["draft"] == true {
             return Ok(blocked("Proteções ou mergeabilidade recusaram a operação."));
@@ -642,7 +670,7 @@ async fn merge(
         if confirmed["merged"] != true {
             return Ok(json!({"state":"pending"}));
         }
-        sha(&confirmed, "merge_commit_sha")?.to_owned()
+        gateway.merged_commit(number, &confirmed).await?
     };
     let current = gateway.branch().await?;
     let latest = sha(&current["commit"], "sha")?;
@@ -743,6 +771,9 @@ mod tests {
             .route("/repos/owner/repo/actions/runs/8/attempts/1/jobs",get(||async {
                 Json(json!({"jobs":[{"name":"verify","head_sha":HEAD,"conclusion":"success"},
                     {"name":"verify","head_sha":NEXT,"conclusion":"neutral"}]}))
+            }))
+            .route("/repos/owner/repo/issues/3/events",get(||async {
+                Json(json!([{"event":"closed","commit_id":NEXT},{"event":"merged","commit_id":HEAD}]))
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -767,6 +798,13 @@ mod tests {
             Check::Failed
         );
         assert_eq!(gateway.checks(HEAD, "push").await.unwrap(), Check::Pending);
+        assert_eq!(
+            gateway
+                .merged_commit(3, &json!({"merged":true}))
+                .await
+                .unwrap(),
+            HEAD
+        );
         server.abort();
     }
 }
