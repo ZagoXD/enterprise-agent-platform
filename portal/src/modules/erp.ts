@@ -10,7 +10,7 @@ export type Paging = { count: number; page: number; limit: number; source: strin
 export type Invoice = { branch_id: string; document: string; series: string; issued_on: string; customer_code: string; customer_name: string; total_cents: number }
 export type Order = { branch_id: string; order_number: string; ordered_on: string; supplier_code: string; supplier_name: string; product_code: string; quantity: number; total_cents: number }
 export type SeriesRow = { key: string; count: number; total_cents: number }
-export type InvoiceSummary = { count: number; total_cents: number; series: SeriesRow[]; filters: Filters; as_of: string; source: string }
+export type InvoiceSummary = { count: number; cancelled_count: number; total_cents: number; series: SeriesRow[]; filters: Filters; as_of: string; source: string }
 export type DirectoryEntry = { branch_id: string; code: string; name: string }
 export type InventoryEntry = { branch_id: string; product_code: string; product_name: string; quantity: number }
 

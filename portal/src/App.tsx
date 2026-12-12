@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import {
   Bell, BookOpen, Brain, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Command,
-  FolderOpen, GitPullRequest, House, LogOut, Menu, Search, Settings, Shield, Sparkles, X,
+  ClipboardList, FolderOpen, GitPullRequest, House, LogOut, Menu, Search, Shield, Sparkles, X,
 } from 'lucide-react'
+import { AgentLogs, AssistantAdmin } from './AgentOperations'
 import { ApiError, client, type Session } from './api'
 import { areas, areaNames, samples, type Area } from './areas'
 import { Chat } from './Chat'
@@ -10,6 +11,7 @@ import { Activity, Home, Technology } from './Home'
 import { Hub, TaskDetail, Workers } from './Hub'
 import { Audit, Files, Memory, Playbook } from './Resources'
 import { ArrowLink, Badge, DataTable, Empty, ErrorBox, Loading, PageHead, SectionHead } from './shared'
+import { GeneratedApp, usePublishedApps } from './modules/GeneratedApps'
 import { Directory, Invoices } from './modules/Invoices'
 import { Inventory } from './modules/Inventory'
 import { Purchases } from './modules/Purchases'
@@ -24,7 +26,7 @@ const navigation = [
   { id: 'playbook', href: '#/playbook', label: 'Playbook', icon: BookOpen },
   { id: 'chat', href: '#/chat', label: 'Assistente', icon: Sparkles },
   { id: 'hub', href: '#/hub', label: 'Development Hub', icon: GitPullRequest },
-  { id: 'memory', href: '#/memory', label: 'Configurações', icon: Settings },
+  { id: 'memory', href: '#/memory', label: 'Memória do assistente', icon: Brain },
 ]
 
 function Logo({ compact = false }: { compact?: boolean }) {
@@ -93,6 +95,7 @@ const fileTab: Tab = { id: 'files', label: 'Arquivos', content: () => <Files /> 
 
 function Module({ area, tabId }: { area: Area; tabId?: string }) {
   const Dashboard = AgentInvoiceDashboard
+  const published = usePublishedApps(area.id)
   let tabs: Tab[]
   switch (area.id) {
     case 'comercial':
@@ -126,6 +129,9 @@ function Module({ area, tabId }: { area: Area; tabId?: string }) {
     }
   }
   tabs.push(fileTab)
+  for (const app of published.data?.apps ?? []) {
+    tabs.push({ id: 'app-' + app.id, label: app.title, content: () => <GeneratedApp id={app.id} withinArea /> })
+  }
   const active = tabId ? tabs.find((tab) => tab.id === tabId) : tabs[0]
   const base = '#/area/' + area.id
 
@@ -135,6 +141,8 @@ function Module({ area, tabId }: { area: Area; tabId?: string }) {
     <nav className="tabs" aria-label={'Seções de ' + area.name}>{tabs.map((tab) => <a key={tab.id}
       href={base + '/' + tab.id} aria-current={tab.id === active?.id ? 'page' : undefined}>{tab.label}</a>)}</nav>
     {active ? <div className="module-content" key={active.id}>{active.content()}</div> :
+      tabId?.startsWith('app-') && published.pending ? <Loading label="Buscando aplicações publicadas…" /> :
+      tabId?.startsWith('app-') && published.error !== undefined ? <ErrorBox error={published.error} retry={published.reload} /> :
       <Empty title="Página indisponível" description="Selecione uma seção disponível para esta área." icon={FolderOpen} />}
   </>
 }
@@ -153,14 +161,15 @@ function Workspace({ session, signedOut }: { session: Session; signedOut: () => 
   const [drawer, setDrawer] = useState(false)
   const [logoutError, setLogoutError] = useState<unknown>()
   const [currentArea, setCurrentArea] = useState(session.area)
-  const [page, sub, tab] = path
+  const [page = 'home', sub, tab] = path
   const known = areas.find((entry) => entry.id === sub)
   const visible = areas.filter((entry) => session.areas.includes(entry.id))
   const requestedArea = (page === 'area' || page === 'chat') && known ? known.id : currentArea
   const contextArea = session.areas.includes(requestedArea) ? requestedArea : session.area
   const inaccessible = (page === 'area' || page === 'chat') && sub && (!known || !session.areas.includes(known.id))
-  const title = page === 'area' && known ? known.name : page === 'workers' ? 'Workers' : page === 'audit' ? 'Auditoria' : navigation.find((entry) => entry.id === page)?.label
-  const activePage = page === 'workers' ? 'hub' : page
+  const adminTitles: Record<string, string> = { workers: 'Workers', audit: 'Auditoria', 'assistant-admin': 'Assistente e memória', 'agent-logs': 'Logs dos agentes' }
+  const title = page === 'area' && known ? known.name : adminTitles[page] ?? navigation.find((entry) => entry.id === page)?.label
+  const activePage = page === 'workers' || page === 'agent-logs' ? 'hub' : page === 'assistant-admin' ? 'memory' : page
   const initials = (session.name || session.username).split(/[.\s]+/).slice(0, 2).map((part) => part.charAt(0)).join('').toUpperCase()
   const roleLabel = isAdmin(session.role) ? 'Administração' : canDevelop(session.role) ? 'Keyuser' : 'Funcionário'
 
@@ -203,10 +212,13 @@ function Workspace({ session, signedOut }: { session: Session; signedOut: () => 
   let content: ReactNode
   if (inaccessible) content = <Denied />
   else if (page === 'area' && known) content = <Module area={known} tabId={tab} />
+  else if (page === 'app' && sub) content = <GeneratedApp id={sub} />
   else if (page === 'chat') content = <Chat key={contextArea} />
   else if (page === 'playbook') content = <Playbook key={contextArea} />
   else if (page === 'memory') content = <Memory />
   else if (page === 'audit') content = isAdmin(session.role) ? <Audit /> : <Denied />
+  else if (page === 'assistant-admin') content = isAdmin(session.role) ? <AssistantAdmin /> : <Denied />
+  else if (page === 'agent-logs') content = isAdmin(session.role) ? <AgentLogs taskId={sub} /> : <Denied />
   else if (page === 'activity') content = <Activity />
   else if (page === 'hub') content = sub ? <TaskDetail id={sub} key={sub} /> : canDevelop(session.role) ? <Hub /> : <Denied />
   else if (page === 'workers') content = isAdmin(session.role) ? <Workers /> : <Denied />
@@ -238,6 +250,11 @@ function Workspace({ session, signedOut }: { session: Session; signedOut: () => 
           {visible.map(({ id, name, icon: Icon }) => <a key={id} href={'#/area/' + id} aria-current={page === 'area' && sub === id ? 'page' : undefined} title={name}>
             <Icon size={17} /><span>{name}</span><ChevronRight size={14} className="area-arrow" /></a>)}
         </nav>
+        {isAdmin(session.role) && <nav className="area-nav admin-nav" aria-label="Ferramentas de TI">
+          <p>TI</p>
+          <a href="#/assistant-admin" aria-current={page === 'assistant-admin' ? 'page' : undefined}><Brain size={17} /><span>Assistente e memória</span></a>
+          <a href="#/agent-logs" aria-current={page === 'agent-logs' ? 'page' : undefined}><ClipboardList size={17} /><span>Logs dos agentes</span></a>
+        </nav>}
         <div className="sidebar-status"><span className="stage-dot stage-green" /><span>Ambiente local</span></div>
       </aside>
       {mobileNav && <button type="button" className="nav-overlay" aria-label="Fechar navegação" onClick={() => setMobileNav(false)} />}

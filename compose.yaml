@@ -16,8 +16,14 @@ x-db: &db
 x-after-portal: &after-portal
   portal:
     condition: service_healthy
+x-agent-logging: &agent-logging
+  driver: json-file
+  options:
+    max-size: "5m"
+    max-file: "3"
 x-agent: &agent
   <<: *db
+  ERP_DATABASE_URL: ${ERP_DATABASE_URL}
   OPENAI_AGENTS_API_KEY: ${OPENAI_AGENTS_API_KEY:-}
   OPENAI_DEV_MODEL: ${OPENAI_DEV_MODEL:-}
   OPENAI_QA_MODEL: ${OPENAI_QA_MODEL:-}
@@ -44,6 +50,7 @@ x-github: &github
   GITHUB_POLL_INTERVAL_SECONDS: ${GITHUB_POLL_INTERVAL_SECONDS:-15}
   GITHUB_REQUIRED_CHECK: ${GITHUB_REQUIRED_CHECK:-verify}
   AUTO_MERGE_LOW_RISK: ${AUTO_MERGE_LOW_RISK:-false}
+  AUTO_MERGE_GENERATED_APPS: ${AUTO_MERGE_GENERATED_APPS:-true}
 services:
   postgres:
     image: postgres:16-alpine
@@ -94,6 +101,7 @@ services:
       target: portal
     environment:
       <<: *db
+      ERP_DATABASE_URL: ${ERP_DATABASE_URL}
       APP_ENV: ${APP_ENV:-local}
       APP_URL: ${APP_URL:-http://localhost:8080}
       OPENAI_CHAT_API_KEY: ${OPENAI_CHAT_API_KEY:-}
@@ -119,6 +127,7 @@ services:
   dev:
     <<: *core
     command: [worker, dev]
+    logging: *agent-logging
     environment: *agent
     depends_on: *after-portal
     healthcheck:
@@ -129,6 +138,7 @@ services:
   qa:
     <<: *core
     command: [worker, qa]
+    logging: *agent-logging
     environment: *agent
     depends_on: *after-portal
     healthcheck:
@@ -139,6 +149,7 @@ services:
   gateway:
     <<: *core
     command: [worker, ci]
+    logging: *agent-logging
     environment:
       <<: *github
       HUB_MOCK_CI_FAIL: ${HUB_MOCK_CI_FAIL:-false}
@@ -152,6 +163,7 @@ services:
   merge:
     <<: *core
     command: [worker, merge]
+    logging: *agent-logging
     environment: *github
     depends_on: *after-portal
     healthcheck:

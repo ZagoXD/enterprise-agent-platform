@@ -120,6 +120,9 @@ async fn streamable_http_tool_calls_match_postgres_fixture_and_enforce_scope() {
     let summary = client.tool(&sales, "invoice_summary", params("01")).await;
     assert_eq!(summary["structuredContent"]["series"][0]["key"], day);
     assert_eq!(summary["structuredContent"]["series"][0]["count"], 15);
+    assert_eq!(summary["structuredContent"]["cancelled_count"], 2);
+    let other_branch = client.tool(&sales, "invoice_summary", params("02")).await;
+    assert_eq!(other_branch["isError"], true);
     let expected_cents: i64 = sqlx::query_scalar("SELECT sum(total_cents)::bigint FROM api.invoices WHERE branch_id='01' AND issued_on=$1::text::date")
         .bind(&day).fetch_one(&pool).await.unwrap();
     assert_eq!(summary["structuredContent"]["total_cents"], expected_cents);

@@ -3,12 +3,13 @@ import { ArrowUp, Bot, ClipboardCheck, FileText, GitPullRequest, History, Plus, 
 import { query } from './api'
 import { areaNames } from './areas'
 import { readChat, type ChatMessage, type Draft, type ToolResult } from './chatProtocol'
-import { brl, dateTime, number, shortDate } from './model'
+import { brl, dateTime, externalUrl, number, shortDate, statusLabel, statusTone } from './model'
 import { Badge, Empty, ErrorBox, Loading, PageHead, useQuery } from './shared'
 import { canDevelop, useWorkspace } from './workspace'
 
 type Conversation = { id: string; title: string }
 type HistoryResult = { conversations: Conversation[]; messages: ChatMessage[]; conversation_id?: string }
+type ProposalApproval = { proposal_id: string; proposal_revision: number }
 
 const defaultSuggestions = [
   'Quais são as regras de acesso ao portal?',
@@ -36,20 +37,50 @@ function ToolCard({ tool }: { tool: ToolResult }) {
   </div>
 }
 
-function DraftCard({ draft, approve, disabled }: { draft: Draft; approve: () => void; disabled: boolean }) {
+function DraftCard({ draft, approve, disabled, execute }: { draft: Draft; approve: () => void; disabled: boolean; execute: boolean }) {
   const scope = draft.spec?.scope ?? draft.scope ?? []
   const criteria = draft.spec?.acceptance_criteria ?? draft.acceptance_criteria ?? []
+  const excluded = draft.spec?.out_of_scope ?? []
+  const dependencies = draft.spec?.dependencies ?? []
+  const reviewOnly = draft.spec?.review_only === true
   return <div className="draft-card">
-    <div className="tool-head"><ClipboardCheck size={17} /><strong>Proposta de desenvolvimento</strong><Badge tone="amber">Rascunho</Badge></div>
+    <div className="tool-head"><ClipboardCheck size={17} /><strong>Proposta de desenvolvimento</strong><Badge tone="amber">{reviewOnly ? 'Para revisão' : 'Rascunho'}</Badge></div>
     <h3>{draft.title}</h3>
     {(draft.spec?.objective || draft.objective || draft.description) && <p>{draft.spec?.objective || draft.objective || draft.description}</p>}
     {scope.length > 0 && <><strong>Escopo</strong><ul>{scope.map((item) => <li key={item}>{item}</li>)}</ul></>}
+    {excluded.length > 0 && <><strong>Fora desta entrega</strong><ul>{excluded.map((item) => <li key={item}>{item}</li>)}</ul></>}
     {criteria.length > 0 && <><strong>Critérios de aceite</strong><ul>{criteria.map((item) => <li key={item}>{item}</li>)}</ul></>}
-    <button className="button primary" disabled={disabled} onClick={approve}><ClipboardCheck size={16} /> Confirmar e colocar na fila</button>
+    {dependencies.length > 0 && <><strong>Dependências e pendências</strong><ul>{dependencies.map((item) => <li key={item}>{item}</li>)}</ul></>}
+    {reviewOnly
+      ? draft.id && <div className="inline-actions">
+        <a className="task-link" href={'#/hub/' + draft.id}><ClipboardCheck size={16} />Abrir proposta no Development Hub</a>
+        {!disabled && <button className="button primary" onClick={approve}>{execute ? 'Aprovar e executar' : 'Publicar para TI'}</button>}
+      </div>
+      : <button className="button primary" disabled={disabled} onClick={approve}><ClipboardCheck size={16} /> Confirmar e colocar na fila</button>}
   </div>
 }
 
-function Message({ message, action }: { message: ChatMessage; action?: () => void }) {
+function GeneratedTaskProgress({ id }: { id: string }) {
+  const { api } = useWorkspace()
+  const [finished, setFinished] = useState(false)
+  const load = useCallback(async () => {
+    const { task } = await api.json<{ task: { status: string; blocked_reason?: string; pr_url?: string } }>('/tasks/' + encodeURIComponent(id))
+    setFinished(['DONE', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(task.status))
+    return task
+  }, [api, id])
+  const progress = useQuery(load, finished ? 0 : 4_000)
+  if (!progress.data) return null
+  const { status, blocked_reason } = progress.data
+  const prUrl = externalUrl(progress.data.pr_url)
+  return <div className="inline-actions">
+    <Badge tone={statusTone(status)}>{statusLabel[status] ?? status}</Badge>
+    {blocked_reason && <span>{blocked_reason}</span>}
+    {prUrl && <a className="button compact" href={prUrl} target="_blank" rel="noreferrer">Ver PR no GitHub</a>}
+    {status === 'DONE' && <a className="button primary compact" href={'#/app/' + id}>Abrir aplicação publicada</a>}
+  </div>
+}
+
+function Message({ message, action, execute = false, track = false }: { message: ChatMessage; action?: () => void; execute?: boolean; track?: boolean }) {
   const own = message.role === 'user'
   return <div className={'message' + (own ? ' user-message' : '')}>
     {!own && <div className="bot-avatar"><Bot size={17} /></div>}
@@ -57,9 +88,11 @@ function Message({ message, action }: { message: ChatMessage; action?: () => voi
       {message.text && <div className="bubble">{message.text.split(/(\*\*[^*]+\*\*)/g).map((part, index) =>
         part.startsWith('**') && part.endsWith('**') ? <strong key={index}>{part.slice(2, -2)}</strong> : part,
       )}</div>}
+      {message.source && <Badge>{message.source === 'openai' ? 'OpenAI' : 'Catálogo do sandbox'}</Badge>}
       {message.tool && <ToolCard tool={message.tool} />}
-      {message.draft && <DraftCard draft={message.draft} approve={() => action?.()} disabled={!action} />}
+      {message.draft && <DraftCard draft={message.draft} approve={() => action?.()} disabled={!action} execute={execute} />}
       {message.task?.id && <a className="task-link" href={'#/hub/' + message.task.id}><GitPullRequest size={16} />Abrir tarefa {message.task.code ?? ''}</a>}
+      {track && message.task?.kind === 'generated_app' && <GeneratedTaskProgress key={message.task.id} id={message.task.id} />}
     </div>
   </div>
 }
@@ -83,10 +116,13 @@ export function Chat({ embedded = false, onClose }: { embedded?: boolean; onClos
   const history = useQuery(load)
   const messages = local ?? (conversation === 'new' ? [] : history.data?.messages ?? [])
   const activeConversation = conversation === 'new' ? undefined : conversation || history.data?.conversation_id
-  const currentProposals = messages.filter((message) => message.draft)
-  const proposal = currentProposals.at(-1)?.draft
   const latestProposal = messages.map((message) => Boolean(message.draft)).lastIndexOf(true)
-  const taskExists = messages.slice(latestProposal + 1).some((message) => message.task)
+  const latestDiscussion = messages.map((message) => Boolean(message.proposal_discussion)).lastIndexOf(true)
+  const proposal = latestProposal > latestDiscussion ? messages[latestProposal]?.draft : undefined
+  const execute = session.mode.llm === 'real'
+  const latestGenerated = messages.map((message) => message.task?.kind === 'generated_app').lastIndexOf(true)
+  const taskExists = Boolean(proposal?.id && messages.slice(latestProposal + 1).some(({ task }) =>
+    task && task.id === proposal.id && (!execute || task.kind !== 'design_review')))
 
   useEffect(() => {
     mounted.current = true
@@ -108,7 +144,7 @@ export function Chat({ embedded = false, onClose }: { embedded?: boolean; onClos
     setError(undefined)
   }
 
-  async function send(text: string) {
+  async function send(text: string, approval?: ProposalApproval) {
     const value = text.trim()
     if (!value || controller.current) return
     const signal = new AbortController()
@@ -123,7 +159,7 @@ export function Chat({ embedded = false, onClose }: { embedded?: boolean; onClos
       const response = await api.request('/chat', {
         method: 'POST',
         headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json' },
-        body: JSON.stringify({ area, text: value, conversation_id: activeConversation }),
+        body: JSON.stringify({ area, text: value, conversation_id: activeConversation, ...approval }),
         signal: signal.signal,
       })
       const result = await readChat(response, (piece) => {
@@ -140,9 +176,10 @@ export function Chat({ embedded = false, onClose }: { embedded?: boolean; onClos
     } catch (caught) {
       if (mounted.current) {
         if (!signal.signal.aborted) setError(caught)
-        setDraftText(signal.signal.aborted ? '' : value)
-        setLocal(signal.signal.aborted ? undefined : previous)
-        if (signal.signal.aborted) history.reload()
+        const reload = signal.signal.aborted || Boolean(approval)
+        setDraftText(reload ? '' : value)
+        setLocal(reload ? undefined : previous)
+        if (reload) history.reload()
       }
     } finally {
       controller.current = null
@@ -154,10 +191,13 @@ export function Chat({ embedded = false, onClose }: { embedded?: boolean; onClos
   }
 
   async function confirm() {
-    if (busy || confirmed || !proposal) return
+    if (busy || confirmed || !proposal?.id || proposal.revision == null) return
     // The conversation binds the confirmation to its tracked proposal and records the resulting task in history.
     setConfirmed(true)
-    await send('Gostei, pode implementar')
+    await send(proposal.spec?.review_only ? (execute ? 'Aprovar e executar' : 'Enviar para TI') : 'Gostei, pode implementar', {
+      proposal_id: proposal.id,
+      proposal_revision: proposal.revision,
+    })
     setConfirmed(false)
   }
 
@@ -190,8 +230,9 @@ export function Chat({ embedded = false, onClose }: { embedded?: boolean; onClos
               <Empty title="Como posso ajudar?" description={'Consultas e propostas em ' + areaNames[area] + '.'} icon={Sparkles} />
               <div className="suggestions">{(suggestions[area] ?? defaultSuggestions).map((text) => <button className="button" key={text} onClick={() => void send(text)}>{text}</button>)}</div>
             </div>}
-            {messages.map((message, index) => <Message key={message.id ?? index} message={message}
-              action={index === latestProposal && !busy && !confirmed && !taskExists && canDevelop(session.role) ? () => void confirm() : undefined} />)}
+            {messages.map((message, index) => <Message key={message.id ?? index} message={message} execute={execute} track={index === latestGenerated}
+              action={proposal?.id && proposal.revision != null && index === latestProposal &&
+                !busy && !confirmed && !taskExists && canDevelop(session.role) ? () => void confirm() : undefined} />)}
             {streaming && <Message message={{ role: 'assistant', text: streaming }} />}
             {busy && !streaming && <Loading label="Preparando resposta…" />}
             <div ref={bottom} />

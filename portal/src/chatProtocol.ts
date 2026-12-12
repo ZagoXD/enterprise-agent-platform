@@ -10,14 +10,24 @@ export type Draft = {
   nonce?: string
   scope?: string[]
   acceptance_criteria?: string[]
-  spec?: { objective?: string; scope?: string[]; acceptance_criteria?: string[]; data_sources?: string[] }
+  spec?: {
+    objective?: string
+    scope?: string[]
+    out_of_scope?: string[]
+    acceptance_criteria?: string[]
+    data_sources?: string[]
+    dependencies?: string[]
+    review_only?: boolean
+  }
 }
 export type ToolResult = { name: string; data: Record<string, unknown> }
 export type ChatResult = {
   text: string
   conversation_id: string
   draft?: Draft | null
-  task?: { id: string; code?: string; title?: string; status?: string } | null
+  proposal_discussion?: boolean
+  source?: 'openai' | 'catalog'
+  task?: { id: string; code?: string; title?: string; status?: string; kind?: string } | null
   tool?: ToolResult | null
 }
 export type ChatMessage = Omit<ChatResult, 'conversation_id'> & { id?: string; role: string }

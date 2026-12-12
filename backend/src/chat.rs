@@ -86,6 +86,8 @@ struct ChatInput {
     area: String,
     text: String,
     conversation_id: Option<Uuid>,
+    proposal_id: Option<Uuid>,
+    proposal_revision: Option<i32>,
 }
 
 async fn chat(
@@ -164,17 +166,12 @@ async fn reply(
     };
     let words = text.to_lowercase();
     let normalized = words.trim_end_matches(['.', '!', ' ']);
-    let confirm = [
-        "gostei, pode implementar",
-        "pode implementar",
-        "colocar na fila",
-        "confirmar proposta",
-    ]
-    .contains(&normalized);
     let mut metadata = json!({});
     let answer;
     let mut next_draft = None;
-    if confirm {
+    let mut review_spec = None;
+    let mut reopen_discussion = false;
+    if confirms_proposal(normalized) {
         if user.role == "employee" {
             return Err(forbidden());
         }
@@ -183,16 +180,55 @@ async fn reply(
                 .map_err(|_| bad("Rascunho inválido."))?;
             let revision = serde_json::from_value(draft["revision"].clone())
                 .map_err(|_| bad("Revisão inválida."))?;
-            let nonce = serde_json::from_value(draft["nonce"].clone())
-                .map_err(|_| bad("Rascunho sem confirmação."))?;
-            match hub::submit_draft(&app.db, &user.actor(area), draft_id, revision, nonce).await {
-                Ok(task) => {
-                    metadata["task"] = task;
-                    answer =
-                        "Solicitação confirmada. Acompanhe os agentes no Development Hub.".into();
+            if (input.proposal_id.is_some() || input.proposal_revision.is_some())
+                && (input.proposal_id != Some(draft_id)
+                    || input.proposal_revision != Some(revision))
+            {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "A proposta mudou. Recarregue a conversa para conferir a revisão.",
+                ));
+            }
+            if draft["spec"]["review_only"] == true {
+                let execute = app.llm_mode == "real" && normalized != "enviar para ti";
+                let actor = user.actor(area);
+                let submitted = if execute {
+                    hub::execute_review(&app.db, &actor, draft_id, revision).await
+                } else {
+                    hub::submit_review(&app.db, &actor, draft_id, revision).await
+                };
+                match submitted {
+                    Ok(task) => {
+                        let github = task["mode"] == "real";
+                        metadata["task"] = task;
+                        answer = if execute {
+                            if github {
+                                "Proposta aprovada. O Dev vai implementar com o espelho. Após o QA, o gateway abre o PR e acompanha os checks até o merge.".into()
+                            } else {
+                                "Proposta aprovada. O Dev vai implementar com o espelho e os checks automáticos vão validar a publicação local.".into()
+                            }
+                        } else {
+                            "Proposta publicada no Backlog do Development Hub para triagem da TI."
+                                .into()
+                        };
+                    }
+                    Err(error) => {
+                        return Err(ApiError(error.0, error.1));
+                    }
                 }
-                Err(_) => {
-                    answer = "A revisão não pode ser enviada. Abra o cartão no Development Hub para conferir o estado atual.".into();
+            } else {
+                let nonce = serde_json::from_value(draft["nonce"].clone())
+                    .map_err(|_| bad("Rascunho sem confirmação."))?;
+                match hub::submit_draft(&app.db, &user.actor(area), draft_id, revision, nonce).await
+                {
+                    Ok(task) => {
+                        metadata["task"] = task;
+                        answer = "Solicitação confirmada. Acompanhe os agentes no Development Hub."
+                            .into();
+                    }
+                    Err(_) => {
+                        answer = "A revisão não pode ser enviada. Abra o cartão no Development Hub para conferir o estado atual.".into();
+                    }
                 }
             }
         } else {
@@ -200,10 +236,10 @@ async fn reply(
                 "Qual proposta você quer aprovar? Podemos criar um rascunho neste chat primeiro."
                     .into();
         }
-    } else if development_intent(&words) {
+    } else if catalog_draft_requested(&app.llm_mode, normalized) {
         if user.role == "employee" {
             answer = "Um keyuser da área pode enviar a proposta. Posso ajudar a definir os requisitos aqui.".into();
-        } else if let Some((title, description, kind)) = recipe(area, &words) {
+        } else if let Some((title, description, kind)) = recipe(area, normalized) {
             let draft = hub::create_draft(&app.db, &user.actor(area), title, description, kind)
                 .await
                 .map_err(|_| {
@@ -214,13 +250,16 @@ async fn reply(
                 })?;
             next_draft = Some(draft.clone());
             metadata["draft"] = draft;
+            metadata["source"] = json!("catalog");
             answer = format!(
                 "**{title}**\n\n{description}\n\nConfira a proposta e confirme para colocar a tarefa na fila."
             );
         } else {
             answer = "O catálogo de extensões disponíveis tem o dashboard de notas para Comercial e exportação de pedidos para Compras. Se a solicitação for outra, encaminhe os requisitos à TI.".into();
         }
-    } else if words.starts_with("prefiro ") || words.starts_with("lembre que prefiro ") {
+    } else if words.starts_with("lembre que prefiro ")
+        || (app.llm_mode == "mock" && words.starts_with("prefiro "))
+    {
         let preference = if words.contains("gráfic") && words.contains("diári") {
             "Prefere exibição de gráficos diários."
         } else if words.contains("tabela") {
@@ -236,11 +275,27 @@ async fn reply(
             answer="Registrei a preferência como candidata. Confirme em Memória para usá-la em outras conversas.".into();
         }
     } else if app.llm_mode == "real" {
-        let data = llm::chat(app, user, area, id, text, deltas).await?;
-        answer = data["text"]
-            .as_str()
-            .unwrap_or("A resposta está indisponível.")
-            .to_owned();
+        let mut data = llm::chat(app, user, area, id, text, deltas).await?;
+        review_spec = data
+            .as_object_mut()
+            .and_then(|fields| fields.remove("review_spec"));
+        reopen_discussion = review_spec.is_none() && development_intent(&words);
+        if reopen_discussion {
+            metadata["proposal_discussion"] = json!(true);
+        }
+        metadata["source"] = json!("openai");
+        answer = if review_spec.is_some() {
+            if user.role == "employee" {
+                "Preparei a proposta para revisão. Um keyuser da área pode registrá-la no Development Hub.".into()
+            } else {
+                "Salvei o rascunho no Development Hub para revisão. Você pode pedir ajustes aqui no chat.".into()
+            }
+        } else {
+            data["text"]
+                .as_str()
+                .unwrap_or("A resposta está indisponível.")
+                .to_owned()
+        };
         if let Some(tool) = data.get("tool") {
             metadata["tool"] = tool.clone();
         }
@@ -283,18 +338,64 @@ async fn reply(
         };
     }
     let mut tx = app.db.begin().await?;
+    if let Some(spec) = review_spec {
+        let actor = user.actor(area);
+        let draft = if actor.can_write || actor.is_admin {
+            let draft = hub::create_review_draft(&mut tx, &actor, &spec)
+                .await
+                .map_err(|error| ApiError(error.0, error.1))?;
+            next_draft = Some(draft.clone());
+            draft
+        } else {
+            json!({"title":spec["title"],"spec":spec})
+        };
+        metadata["draft"] = draft;
+    }
     sqlx::query("INSERT INTO messages(conversation_id,role,text,metadata) VALUES ($1,'user',$2,'{}'),($1,'assistant',$3,$4)")
         .bind(id).bind(text).bind(&answer).bind(&metadata).execute(&mut *tx).await?;
-    sqlx::query("UPDATE conversations SET touched_at=now(),current_draft=COALESCE($2,current_draft) WHERE id=$1")
-        .bind(id).bind(next_draft).execute(&mut *tx).await?;
+    sqlx::query("UPDATE conversations SET touched_at=now(),current_draft=CASE WHEN $3 THEN NULL ELSE COALESCE($2,current_draft) END WHERE id=$1")
+        .bind(id).bind(next_draft).bind(reopen_discussion).execute(&mut *tx).await?;
     tx.commit().await?;
     metadata["text"] = json!(answer);
     metadata["conversation_id"] = json!(id);
     Ok(metadata)
 }
 
+const REQUEST_CATALOG_DRAFT: &str = "gerar rascunho do catálogo";
+
+fn confirms_proposal(words: &str) -> bool {
+    let request = words
+        .strip_prefix("gostei")
+        .unwrap_or(words)
+        .trim_start_matches([',', '.', '!', ' ']);
+    matches!(
+        request,
+        "pode implementar"
+            | "pode publicar"
+            | "aprovar e executar"
+            | "publicar proposta"
+            | "enviar para ti"
+            | "colocar na fila"
+            | "confirmar proposta"
+    )
+}
+
+fn catalog_draft_requested(mode: &str, words: &str) -> bool {
+    mode == "mock" && (words == REQUEST_CATALOG_DRAFT || development_intent(words))
+}
+
 fn development_intent(words: &str) -> bool {
-    (words.contains("dashboard") || words.contains("painel") || words.contains("excel"))
+    [
+        "dashboard",
+        "painel",
+        "excel",
+        "pizza",
+        "rosca",
+        "gráfico de barras",
+        "grafico de barras",
+    ]
+    .iter()
+    .any(|word| words.contains(word))
         && [
             "quer",
             "gostaria",
@@ -306,6 +407,9 @@ fn development_intent(words: &str) -> bool {
             "export",
             "mont",
             "pode",
+            "ajust",
+            "inclu",
+            "e se",
         ]
         .iter()
         .any(|word| words.contains(word))
@@ -313,16 +417,28 @@ fn development_intent(words: &str) -> bool {
 
 fn recipe(area: &str, words: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match area {
-        "comercial" if words.contains("nota") || words.contains("faturamento") => Some((
-            "Dashboard de notas fiscais",
-            "Acompanhe quantidade, valor e gráfico diário. Filtre por filial autorizada e período. Atualize a cada 30 segundos pela API. Critérios: valores conferem com SF2, canceladas e excluídas ficam de fora, e outras filiais retornam 403.",
-            "invoice_dashboard",
-        )),
-        "compras" if words.contains("excel") || words.contains("export") => Some((
-            "Exportação Excel de pedidos",
-            "Filtre pedidos SC7 por filial e período e exporte para Excel. Critérios: arquivo XLSX legível, totais e resultados autorizados e nenhum registro de outra filial.",
-            "purchase_export",
-        )),
+        "comercial"
+            if words == REQUEST_CATALOG_DRAFT
+                || words.contains("nota")
+                || words.contains("faturamento") =>
+        {
+            Some((
+                "Dashboard de notas fiscais",
+                "Acompanhe quantidade, valor e gráfico diário. Filtre por filial autorizada e período. Atualize a cada 30 segundos pela API. Critérios: valores conferem com SF2, canceladas e excluídas ficam de fora, e outras filiais retornam 403.",
+                "invoice_dashboard",
+            ))
+        }
+        "compras"
+            if words == REQUEST_CATALOG_DRAFT
+                || words.contains("excel")
+                || words.contains("export") =>
+        {
+            Some((
+                "Exportação Excel de pedidos",
+                "Filtre pedidos SC7 por filial e período e exporte para Excel. Critérios: arquivo XLSX legível, totais e resultados autorizados e nenhum registro de outra filial.",
+                "purchase_export",
+            ))
+        }
         _ => None,
     }
 }
@@ -472,6 +588,45 @@ pub async fn context(app: &App, id: Uuid) -> ApiResult<Vec<Value>> {
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
-        .map(|message| json!({"role":message["role"],"content":message["text"]}))
+        .map(|message| {
+            let mut content = message["text"].as_str().unwrap_or_default().to_owned();
+            let spec = &message["draft"]["spec"];
+            if spec["review_only"] == true {
+                content.push_str("\nRascunho anterior para revisão: ");
+                content.push_str(&spec.to_string());
+            }
+            json!({"role":message["role"],"content":content})
+        })
         .collect())
+}
+
+#[cfg(test)]
+mod proposal_tests {
+    use super::*;
+
+    #[test]
+    fn approval_does_not_request_another_draft() {
+        assert!(confirms_proposal("gostei!! pode publicar"));
+        assert!(confirms_proposal("pode publicar"));
+        assert!(confirms_proposal("aprovar e executar"));
+        assert!(confirms_proposal("enviar para ti"));
+        assert!(!confirms_proposal("gostei não, pode publicar"));
+        assert!(!confirms_proposal("pode publicar?"));
+        assert!(!confirms_proposal("pode gerar outro rascunho"));
+    }
+
+    #[test]
+    fn real_planning_does_not_instantly_create_a_catalog_draft() {
+        let idea = "estou pensando em implementar um dashboard de notas com gráfico de barras e pizza de emitidas e canceladas";
+        assert!(development_intent(idea));
+        assert!(!catalog_draft_requested("real", idea));
+        assert!(catalog_draft_requested("mock", idea));
+        assert!(!catalog_draft_requested("real", REQUEST_CATALOG_DRAFT));
+        assert!(catalog_draft_requested("mock", REQUEST_CATALOG_DRAFT));
+        assert_eq!(
+            recipe("comercial", REQUEST_CATALOG_DRAFT).unwrap().2,
+            "invoice_dashboard"
+        );
+        assert!(recipe("rh", REQUEST_CATALOG_DRAFT).is_none());
+    }
 }

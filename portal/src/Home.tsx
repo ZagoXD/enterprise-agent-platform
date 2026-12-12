@@ -77,7 +77,7 @@ export function Technology({ embedded = false }: { embedded?: boolean }) {
   if (!isAdmin(session.role)) return <p className="notice error" role="alert">403 · acesso restrito ao perfil de TI ou Direção.</p>
   return <section className="panel content-panel">
     <SectionHead title={embedded ? 'Operação' : 'Saúde dos serviços'} description="Acompanhe a conexão do portal e os modos ativos."
-      action={<><ArrowLink href="#/audit">Auditoria</ArrowLink><ArrowLink href="#/workers">Administrar workers</ArrowLink></>} />
+      action={<><ArrowLink href="#/assistant-admin">Assistente e memória</ArrowLink><ArrowLink href="#/agent-logs">Logs dos agentes</ArrowLink><ArrowLink href="#/audit">Auditoria</ArrowLink><ArrowLink href="#/workers">Administrar workers</ArrowLink></>} />
     <div className="entry"><div className="stat-icon tone-blue"><Network size={18} /></div><div><strong>API do portal</strong><span>Health endpoint</span></div>
       <Badge tone={result.pending ? 'slate' : result.data?.status !== 'ready' ? 'red' : 'green'}>{result.pending ? 'Consultando' : result.data?.status !== 'ready' ? 'Indisponível' : 'Online'}</Badge></div>
     {result.data && <div className="badges">

@@ -180,6 +180,34 @@ test('confirms a memory, persists it across reload and authorizes private file a
   }
 })
 
+test('exposes agent logs and assistant administration only to the administrative profile', async ({ page, browser, baseURL }) => {
+  await signIn(page, 'ti.admin')
+  const ti = page.getByRole('navigation', { name: 'Ferramentas de TI' })
+  await ti.getByRole('link', { name: 'Assistente e memória' }).click()
+  await expect(page.getByRole('heading', { name: 'Assistente e memória' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Memória por área' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Minha memória' })).toBeVisible()
+  await ti.getByRole('link', { name: 'Logs dos agentes' }).click()
+  await expect(page.getByRole('heading', { name: 'Logs dos agentes' })).toBeVisible()
+  await page.getByLabel('Perfil').selectOption('qa')
+  const response = await page.request.get('/api/admin/agent-logs?profile=qa')
+  expect(response.ok()).toBeTruthy()
+  const { logs } = await response.json() as { logs: { profile: string; created_at: string }[] }
+  expect(logs.every((entry) => entry.profile === 'qa')).toBeTruthy()
+  expect(logs.every((entry) => Date.now() - Date.parse(entry.created_at) <= 7 * 86400_000 + 1000)).toBeTruthy()
+
+  const other = await browser.newContext({ baseURL })
+  try {
+    const commercial = await other.newPage()
+    await signIn(commercial, 'comercial.keyuser')
+    await expect(commercial.getByRole('navigation', { name: 'Ferramentas de TI' })).toHaveCount(0)
+    expect((await commercial.request.get('/api/admin/assistant')).status()).toBe(403)
+    expect((await commercial.request.get('/api/admin/agent-logs')).status()).toBe(403)
+  } finally {
+    await other.close()
+  }
+})
+
 test('renders the dashboard and exports Excel after rebuilding with both approved artifacts', async ({ page, browser, baseURL }) => {
   test.skip(process.env.E2E_EXTENSIONS !== '1', 'Exige rebuild do portal com os dois artefatos aprovados.')
   test.setTimeout(90_000)
@@ -197,6 +225,8 @@ test('renders the dashboard and exports Excel after rebuilding with both approve
   const count = page.locator('.stat').filter({ hasText: 'Notas emitidas' }).locator('strong')
   const format = (value: number) => new Intl.NumberFormat('pt-BR').format(value)
   await expect(count).toHaveText(format(snapshot.count))
+  await expect(page.getByRole('heading', { name: 'Notas por status' })).toBeVisible()
+  await expect(page.locator('.invoice-status-chart dd')).toHaveText([format(snapshot.count), format(snapshot.cancelled_count)])
   if (process.env.E2E_MUTATE_FIXTURE === '1') {
     const id = 'PORTAL-E2E-' + Date.now()
     const fixture = (sql: string) => execFileSync('docker', [

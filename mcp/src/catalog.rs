@@ -39,7 +39,7 @@ fn build_catalog() -> Vec<Value> {
         ),
         (
             "invoice_summary",
-            "Agrega quantidade e valor em centavos das notas emitidas no período.",
+            "Agrega quantidade e valor em centavos das notas válidas e informa a quantidade de canceladas separadamente, pela data de emissão.",
             date_fields(),
             vec![(
                 "group_by",
@@ -161,7 +161,7 @@ fn output(name: &str, source: &str) -> Value {
             json!({"count":integer,"total_cents":integer,"items":rows(&["branch_id","document","series","issued_on","customer_code","customer_name"], &["total_cents"])})
         }
         "invoice_summary" => {
-            json!({"count":integer,"total_cents":integer,"series":rows(&["key"], &["count", "total_cents"])})
+            json!({"count":integer,"total_cents":integer,"cancelled_count":integer,"series":rows(&["key"], &["count", "total_cents"])})
         }
         "list_purchase_orders" => {
             json!({"count":integer,"items":rows(&["branch_id","order_number","ordered_on","supplier_code","supplier_name","product_code","quantity"], &["item","total_cents"])})

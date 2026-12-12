@@ -4,13 +4,13 @@ Portal corporativo, chatbot com MCP e fila de desenvolvimento com dois workers D
 
 ## Instalação
 
-Use Git, PowerShell 7.2+, Node 24 e Docker com Compose v2 ou superior. No Windows, use o Docker Desktop com contêineres Linux. Rust 1.99.1 é usado na imagem e no CI. Reserve 4 CPUs, 8 GB de RAM para o Docker e espaço para imagens e dependências. Os downloads são necessários no primeiro build.
+Use Git, Windows PowerShell 5.1 ou PowerShell 7, Node 24 e Docker com Compose v2 ou superior. Os scripts em `workers/` usam PowerShell 7.2+. No Windows, use o Docker Desktop com contêineres Linux. Rust 1.99.1 é usado na imagem e no CI. Reserve 4 CPUs, 8 GB de RAM para o Docker e espaço para imagens e dependências. Os downloads são necessários no primeiro build.
 
 ```powershell
 git clone https://github.com/ZagoXD/enterprise-agent-platform.git
 cd enterprise-agent-platform
-pwsh -NoProfile -File scripts/sandbox.ps1 setup
-pwsh -NoProfile -File scripts/sandbox.ps1 up
+./scripts/sandbox.ps1 setup
+./scripts/sandbox.ps1 up
 ```
 
 Abra [localhost:8080](http://localhost:8080). Senha comum, exclusiva da demonstração local: `SandboxDemo!2026`.
@@ -25,7 +25,9 @@ Abra [localhost:8080](http://localhost:8080). Senha comum, exclusiva da demonstr
 
 As 15 áreas incluem uma conta `<area>.employee` e uma conta `<area>.keyuser`. O comando `down` preserva PostgreSQL e uploads. [Operação local e diagnóstico](docs/operacao.md).
 
-## Demonstração
+Com OpenAI em modo real, peça “Pode gerar o rascunho da tarefa para eu analisar?” após discutir os requisitos. Revise o cartão e clique em **Aprovar e executar**. O Dev implementa a extensão de dados consultando o espelho PostgreSQL. Com GitHub em modo real, o gateway abre o PR, verifica os checks e integra sob as regras da main. A nova aba aparece na área após a confirmação do merge. Use **Publicar para TI** no Hub quando quiser triagem humana.
+
+## Demonstração em modo mock
 
 1. Entre como `comercial.keyuser`. No **Chatbot**, pergunte “Quantas notas fiscais foram emitidas hoje na filial 01?”. Confira a fonte SF2, os filtros e o total no cartão. A filial 02 fica fora do escopo da conta.
 2. Peça “Quero um dashboard das notas fiscais em tempo real com filtro de filial e gráfico diário”. Revise o rascunho e confirme com “Gostei, pode implementar”.
@@ -91,7 +93,7 @@ Crie e instale uma GitHub App privada exclusivamente no repositório de teste. C
 ## Testes
 
 ```powershell
-pwsh -NoProfile -File scripts/sandbox.ps1 test
+./scripts/sandbox.ps1 test
 pwsh -NoProfile -File workers/check-sandbox.ps1
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings

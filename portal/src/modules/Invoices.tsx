@@ -36,13 +36,14 @@ export function Invoices() {
 
 export function InvoiceDashboard({ refresh = 30 }: { refresh?: number }) {
   const { api, area } = useWorkspace()
-  const { filters, apply } = useFilters(13)
+  const { filters, apply } = useFilters(29)
   const branches = useBranches()
   const load = useCallback(() => api.json<InvoiceSummary>('/erp/invoice_summary', 'POST', {
     area, ...filters, group_by: 'day',
   }), [api, area, filters])
   const result = useQuery(load, refresh * 1_000)
   const peak = Math.max(1, ...(result.data?.series.map((row) => row.count) ?? []))
+  const totalByStatus = result.data ? result.data.count + result.data.cancelled_count : 0
 
   return <>
     <FilterBar initial={filters} branches={branches} apply={apply} actions={<Badge tone="green"><Clock size={14} /> Atualiza a cada {refresh}s</Badge>} />
@@ -64,6 +65,19 @@ export function InvoiceDashboard({ refresh = 30 }: { refresh?: number }) {
           </details>
         </>}
         <Freshness source={result.data.source} asOf={result.data.as_of} />
+      </section>
+      <section className="panel content-panel">
+        <SectionHead title="Notas por status" description="Quantidade de notas válidas e canceladas pela data de emissão, de acordo com os filtros selecionados." />
+        {totalByStatus === 0 ? <Empty title="Nenhuma nota para comparar no período" icon={FileText} /> :
+          <div className="invoice-status-chart">
+            <div className="invoice-pie" aria-hidden="true" style={{
+              background: `conic-gradient(#2f61b8 0 ${result.data.count / totalByStatus * 100}%, #e8a04e 0 100%)`,
+            }} />
+            <dl>
+              <div><dt><span className="invoice-status-dot issued" />Válidas</dt><dd>{number(result.data.count)}</dd></div>
+              <div><dt><span className="invoice-status-dot cancelled" />Canceladas</dt><dd>{number(result.data.cancelled_count)}</dd></div>
+            </dl>
+          </div>}
       </section>
     </>}
   </>

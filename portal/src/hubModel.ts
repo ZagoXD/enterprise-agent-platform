@@ -1,3 +1,21 @@
+export type WorkerActivity = {
+  profile: string
+  worker_id: string
+  started_at: string
+  completed_at: string | null
+  active: boolean
+}
+
+export const workerProfiles: Record<string, string> = {
+  dev: 'Dev', qa: 'QA', ci: 'Gateway GitHub', merge: 'Integração',
+}
+
+export function workerLabel(profile: string, id: string) {
+  const name = workerProfiles[profile] ?? 'Worker'
+  const slot = /^(?:dev|qa)-(\d+)-/.exec(id)
+  return slot ? `${name} ${Number(slot[1]) + 1}` : name
+}
+
 export type Task = {
   id: string
   code: string
@@ -23,7 +41,9 @@ export type Task = {
   blocked_reason?: string
   created_at: string
   updated_at: string
+  triage_submitted_at?: string | null
   mode: string
+  activity?: WorkerActivity | null
 }
 
 export type TaskEvent = {
