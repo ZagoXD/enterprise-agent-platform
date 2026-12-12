@@ -129,9 +129,13 @@ function Module({ area, tabId }: { area: Area; tabId?: string }) {
     }
   }
   tabs.push(fileTab)
+  const replacements = new Map<string, Tab>()
   for (const app of published.data?.apps ?? []) {
-    tabs.push({ id: 'app-' + app.id, label: app.title, content: () => <GeneratedApp id={app.id} withinArea /> })
+    const tab = { id: 'app-' + app.id, label: app.title, content: () => <GeneratedApp id={app.id} key={app.id} withinArea /> }
+    if (app.replaces_tab && !replacements.has(app.replaces_tab)) replacements.set(app.replaces_tab, tab)
+    if (!app.replaces_tab || tabId === tab.id) tabs.push(tab)
   }
+  tabs = tabs.map((tab) => replacements.has(tab.id) ? { ...replacements.get(tab.id)!, id: tab.id } : tab)
   const active = tabId ? tabs.find((tab) => tab.id === tabId) : tabs[0]
   const base = '#/area/' + area.id
 
@@ -213,9 +217,9 @@ function Workspace({ session, signedOut }: { session: Session; signedOut: () => 
   if (inaccessible) content = <Denied />
   else if (page === 'area' && known) content = <Module area={known} tabId={tab} />
   else if (page === 'app' && sub) content = <GeneratedApp id={sub} />
-  else if (page === 'chat') content = <Chat key={contextArea} />
+  else if (page === 'chat') content = <Chat key={contextArea + '/' + (tab ?? '')} initialConversation={tab} />
   else if (page === 'playbook') content = <Playbook key={contextArea} />
-  else if (page === 'memory') content = <Memory />
+  else if (page === 'memory') content = <Memory key={sub ?? 'all'} selectedId={sub} />
   else if (page === 'audit') content = isAdmin(session.role) ? <Audit /> : <Denied />
   else if (page === 'assistant-admin') content = isAdmin(session.role) ? <AssistantAdmin /> : <Denied />
   else if (page === 'agent-logs') content = isAdmin(session.role) ? <AgentLogs taskId={sub} /> : <Denied />

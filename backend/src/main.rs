@@ -6,6 +6,7 @@ mod github;
 mod hub;
 mod knowledge;
 mod llm;
+mod memory_context;
 mod mirror;
 
 use axum::{
@@ -134,7 +135,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "worker" => {
             let profile = env::args().nth(2).ok_or("informe o perfil do worker")?;
-            if !["dev", "qa", "ci", "merge"].contains(&profile.as_str()) {
+            if !["spec", "dev", "qa", "ci", "merge"].contains(&profile.as_str()) {
                 return Err("perfil inválido".into());
             }
             let slots = match profile.as_str() {
@@ -168,11 +169,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             auth::seed(&app).await?;
             knowledge::seed(&app).await?;
             tokio::spawn(hub::maintain_agent_logs(app.db.clone()));
+            tokio::spawn(memory_context::compact_loop(app.clone()));
             let secured = Router::new()
                 .route("/api/me", get(auth::me))
                 .route("/api/logout", post(auth::logout))
                 .route("/api/areas/{area}", get(knowledge::area))
                 .merge(chat::routes())
+                .merge(memory_context::routes())
                 .merge(knowledge::routes())
                 .merge(files::routes())
                 .merge(generated::routes())

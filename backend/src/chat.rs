@@ -1,7 +1,7 @@
 use crate::{
     ApiError, ApiResult, App,
     auth::{Session, User},
-    bad, forbidden, hub, knowledge, llm, missing,
+    bad, forbidden, hub, knowledge, llm, memory_context, missing,
 };
 use axum::{
     Extension, Json, Router,
@@ -30,6 +30,7 @@ pub fn routes() -> Router<App> {
 struct ChatQuery {
     area: String,
     conversation_id: Option<Uuid>,
+    before: Option<i64>,
 }
 
 async fn history(
@@ -39,7 +40,7 @@ async fn history(
 ) -> ApiResult<Json<Value>> {
     session.user.area(&query.area)?;
     let conversations: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('id',id,'title',title)
+        "SELECT jsonb_build_object('id',id,'title',title,'project_id',project_id)
         FROM conversations WHERE user_id=$1 AND area=$2 ORDER BY touched_at DESC LIMIT 100",
     )
     .bind(session.user.id)
@@ -51,14 +52,45 @@ async fn history(
             .first()
             .and_then(|item| serde_json::from_value(item["id"].clone()).ok())
     });
-    let messages = if let Some(id) = id {
+    let mut messages = if let Some(id) = id {
         conversation(&app, &session.user, &query.area, id).await?;
-        messages(&app, id).await?
+        messages(&app, id, query.before).await?
     } else {
         vec![]
     };
+    let has_older = messages.len() > 100;
+    if has_older {
+        messages.remove(0);
+    }
+    let project_id: Option<Uuid> = match id {
+        Some(id) => sqlx::query_scalar(
+            "SELECT project_id FROM conversations WHERE id=$1 AND user_id=$2 AND area=$3",
+        )
+        .bind(id)
+        .bind(session.user.id)
+        .bind(&query.area)
+        .fetch_optional(&app.db)
+        .await?
+        .flatten(),
+        None => None,
+    };
+    let checkpoint: Option<Value> = match id.filter(|_| query.before.is_none()) {
+        Some(id) => {
+            sqlx::query_scalar(
+                "SELECT jsonb_build_object('through_id',p.through_id,'summary',p.summary)
+            FROM chat_checkpoints p JOIN conversations c ON c.id=p.conversation_id
+            WHERE c.id=$1 AND c.user_id=$2 AND c.area=$3",
+            )
+            .bind(id)
+            .bind(session.user.id)
+            .bind(&query.area)
+            .fetch_optional(&app.db)
+            .await?
+        }
+        None => None,
+    };
     Ok(Json(
-        json!({"conversations":conversations,"messages":messages,"conversation_id":id}),
+        json!({"conversations":conversations,"messages":messages,"conversation_id":id,"has_older":has_older,"project_id":project_id,"checkpoint":checkpoint}),
     ))
 }
 
@@ -75,10 +107,10 @@ async fn conversation(app: &App, user: &User, area: &str, id: Uuid) -> ApiResult
     Ok(draft)
 }
 
-async fn messages(app: &App, id: Uuid) -> ApiResult<Vec<Value>> {
+async fn messages(app: &App, id: Uuid, before: Option<i64>) -> ApiResult<Vec<Value>> {
     Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',id,'role',role,'text',text,'date',created_at) || metadata
-        FROM (SELECT * FROM messages WHERE conversation_id=$1 ORDER BY id DESC LIMIT 100) recent ORDER BY id")
-        .bind(id).fetch_all(&app.db).await?)
+        FROM (SELECT * FROM messages WHERE conversation_id=$1 AND ($2::bigint IS NULL OR id<$2) ORDER BY id DESC LIMIT 101) recent ORDER BY id")
+        .bind(id).bind(before).fetch_all(&app.db).await?)
 }
 
 #[derive(Deserialize)]
@@ -88,6 +120,18 @@ struct ChatInput {
     conversation_id: Option<Uuid>,
     proposal_id: Option<Uuid>,
     proposal_revision: Option<i32>,
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    temporary: bool,
+    #[serde(default)]
+    temporary_history: Vec<TemporaryMessage>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TemporaryMessage {
+    role: String,
+    text: String,
 }
 
 async fn chat(
@@ -99,6 +143,19 @@ async fn chat(
     session.user.area(&input.area)?;
     if input.text.trim().is_empty() || input.text.chars().count() > 2500 {
         return Err(bad("Use uma mensagem de 1 a 2500 caracteres."));
+    }
+    if input.temporary
+        && (input.conversation_id.is_some()
+            || input.project_id.is_some()
+            || input.proposal_id.is_some()
+            || input.proposal_revision.is_some()
+            || input.temporary_history.len() > memory_context::RECENT_MESSAGES as usize
+            || input
+                .temporary_history
+                .iter()
+                .any(|item| !matches!(item.role.as_str(), "user" | "assistant")))
+    {
+        return Err(bad("Chat temporário aceita apenas mensagens desta sessão."));
     }
     if headers
         .get("accept")
@@ -150,18 +207,70 @@ async fn reply(
 ) -> ApiResult<Value> {
     let area = input.area.as_str();
     let text = input.text.trim();
+    if input.temporary {
+        let mut data = if app.llm_mode == "real" {
+            let mut remaining = memory_context::RECENT_BYTES;
+            let mut context = Vec::new();
+            for message in input.temporary_history.into_iter().rev() {
+                let Some(next) = remaining.checked_sub(message.text.len() + 32) else {
+                    break;
+                };
+                remaining = next;
+                context.push(json!({"role":message.role,"content":message.text}));
+            }
+            context.reverse();
+            let mut result = llm::chat(
+                app,
+                user,
+                area,
+                llm::TurnContext::Temporary(context),
+                text,
+                deltas,
+            )
+            .await?;
+            result["source"] = json!("openai");
+            result
+        } else if text.to_lowercase().contains("nota")
+            && let Some((branch, from, to)) = invoice_intent(&text.to_lowercase())
+        {
+            let result = tool_call(
+                app,
+                user,
+                area,
+                "count_invoices",
+                json!({"branch_id":branch,"date_from":from,"date_to":to}),
+            )
+            .await?;
+            json!({"text":invoice_reply(&result),"tool":{"name":"count_invoices","data":result}})
+        } else {
+            json!({"text":"Você está em um chat temporário. Posso consultar o ERP com as permissões da sua área."})
+        };
+        data["conversation_id"] = Value::Null;
+        return Ok(data);
+    }
     let id = if let Some(id) = input.conversation_id {
+        if input.project_id.is_some() {
+            return Err(bad(
+                "Use o seletor de projeto para mover uma conversa existente.",
+            ));
+        }
         conversation(app, user, area, id).await?;
         id
     } else {
+        if let Some(project) = input.project_id {
+            memory_context::check_project(&app.db, user.id, area, project).await?;
+        }
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO conversations(id,user_id,area,title) VALUES ($1,$2,$3,$4)")
-            .bind(id)
-            .bind(user.id)
-            .bind(area)
-            .bind(text.chars().take(70).collect::<String>())
-            .execute(&app.db)
-            .await?;
+        sqlx::query(
+            "INSERT INTO conversations(id,user_id,area,title,project_id) VALUES ($1,$2,$3,$4,$5)",
+        )
+        .bind(id)
+        .bind(user.id)
+        .bind(area)
+        .bind(text.chars().take(70).collect::<String>())
+        .bind(input.project_id)
+        .execute(&app.db)
+        .await?;
         id
     };
     let words = text.to_lowercase();
@@ -171,7 +280,30 @@ async fn reply(
     let mut next_draft = None;
     let mut review_spec = None;
     let mut reopen_discussion = false;
-    if confirms_proposal(normalized) {
+    if let Some((reference, reason)) = fix_request(text) {
+        let last_task: Option<String> = if reference.is_none() && reason.is_some() {
+            sqlx::query_scalar("SELECT metadata#>>'{task,code}' FROM messages WHERE conversation_id=$1 AND metadata#>>'{task,code}' IS NOT NULL ORDER BY id DESC LIMIT 1")
+                .bind(id).fetch_optional(&app.db).await?
+        } else {
+            None
+        };
+        if let (Some(reference), Some(reason)) = (reference.or(last_task.as_deref()), reason) {
+            let task = hub::request_fix(&app.db, &user.actor(area), reference, reason)
+                .await
+                .map_err(|err| ApiError(err.0, err.1))?;
+            let code = task["code"].as_str().unwrap_or(reference);
+            let state = if task["dispatch_held"] == true {
+                "A tarefa aguarda atribuição de TI ou Diretoria."
+            } else {
+                "A correção entrou na fila."
+            };
+            answer =
+                format!("Tarefa {code} enviada para To fix. Registrei seu comentário. {state}");
+            metadata["task"] = task;
+        } else {
+            answer = "Informe o código e o motivo. Por exemplo, “Coloque REV-23 em To fix: o total diverge do espelho”.".into();
+        }
+    } else if confirms_proposal(normalized) {
         if user.role == "employee" {
             return Err(forbidden());
         }
@@ -203,9 +335,9 @@ async fn reply(
                         metadata["task"] = task;
                         answer = if execute {
                             if github {
-                                "Proposta aprovada. O Dev vai implementar com o espelho. Após o QA, o gateway abre o PR e acompanha os checks até o merge.".into()
+                                "Proposta aprovada e encaminhada para especificação técnica. Se o plano for aprovado, o Dev implementa com o espelho, o QA valida e o gateway acompanha o PR até o merge.".into()
                             } else {
-                                "Proposta aprovada. O Dev vai implementar com o espelho e os checks automáticos vão validar a publicação local.".into()
+                                "Proposta aprovada e encaminhada para especificação técnica. Se o plano for aprovado, o Dev implementa com o espelho e os checks validam a publicação local.".into()
                             }
                         } else {
                             "Proposta publicada no Backlog do Development Hub para triagem da TI."
@@ -257,25 +389,24 @@ async fn reply(
         } else {
             answer = "O catálogo de extensões disponíveis tem o dashboard de notas para Comercial e exportação de pedidos para Compras. Se a solicitação for outra, encaminhe os requisitos à TI.".into();
         }
-    } else if words.starts_with("lembre que prefiro ")
-        || (app.llm_mode == "mock" && words.starts_with("prefiro "))
-    {
-        let preference = if words.contains("gráfic") && words.contains("diári") {
-            "Prefere exibição de gráficos diários."
-        } else if words.contains("tabela") {
-            "Prefere apresentação dos resultados em tabelas."
+    } else if words.starts_with("lembre que ") || words.starts_with("lembre-se que ") {
+        if let Some(entry) = memory_context::learn(&app.db, user.id, area, id, text).await? {
+            metadata["memory_candidate"] = entry;
+            answer =
+                "Registrei uma sugestão. Confirme em Memória para usá-la em outros chats.".into();
         } else {
-            ""
-        };
-        if preference.is_empty() {
-            answer="Posso memorizar preferências de gráficos diários ou apresentação em tabelas. Você também pode revisar suas preferências em Memória.".into();
-        } else {
-            metadata["memory_candidate"] =
-                knowledge::candidate(&app.db, user.id, area, preference, Some(id)).await?;
-            answer="Registrei a preferência como candidata. Confirme em Memória para usá-la em outras conversas.".into();
+            answer="Confira se a memória entre chats está ligada e se a preferência já existe. Use uma frase curta sobre sua forma de trabalhar, sem dados pessoais ou credenciais.".into();
         }
     } else if app.llm_mode == "real" {
-        let mut data = llm::chat(app, user, area, id, text, deltas).await?;
+        let mut data = llm::chat(
+            app,
+            user,
+            area,
+            llm::TurnContext::Conversation(id),
+            text,
+            deltas,
+        )
+        .await?;
         review_spec = data
             .as_object_mut()
             .and_then(|fields| fields.remove("review_spec"));
@@ -284,6 +415,7 @@ async fn reply(
             metadata["proposal_discussion"] = json!(true);
         }
         metadata["source"] = json!("openai");
+        metadata["context_sources"] = data["context_sources"].clone();
         answer = if review_spec.is_some() {
             if user.role == "employee" {
                 "Preparei a proposta para revisão. Um keyuser da área pode registrá-la no Development Hub.".into()
@@ -320,13 +452,26 @@ async fn reply(
                 .into();
         }
     } else {
-        let preferences = knowledge::approved(&app.db, user.id, area).await?;
+        let retrieved = memory_context::retrieve(&app.db, user.id, area, id, text).await?;
+        let preferences: Vec<_> = retrieved
+            .context
+            .iter()
+            .filter_map(|item| item["body"].as_str())
+            .collect();
+        let project: Vec<_> = retrieved
+            .evidence
+            .iter()
+            .filter(|source| source["kind"] == "project_chat")
+            .filter_map(|source| source["title"].as_str())
+            .collect();
         let docs = knowledge::documents(&app.db, area, "").await?;
         let description = docs
             .first()
             .and_then(|doc| doc["body"].as_str())
             .unwrap_or("Escolha uma consulta do catálogo.");
-        answer = if preferences.is_empty() {
+        answer = if !project.is_empty() {
+            format!("Encontrei conversas neste projeto: {}.", project.join(", "))
+        } else if preferences.is_empty() {
             format!(
                 "{description}\n\nPosso consultar notas fiscais ou refinar uma solicitação disponível para a área."
             )
@@ -336,6 +481,13 @@ async fn reply(
                 preferences.join(" ")
             )
         };
+        metadata["context_sources"] = json!(retrieved.evidence);
+    }
+    if metadata["memory_candidate"].is_null()
+        && (words.starts_with("prefiro ") || words.starts_with("costumo "))
+        && let Some(entry) = memory_context::learn(&app.db, user.id, area, id, text).await?
+    {
+        metadata["memory_candidate"] = entry;
     }
     let mut tx = app.db.begin().await?;
     if let Some(spec) = review_spec {
@@ -351,17 +503,90 @@ async fn reply(
         };
         metadata["draft"] = draft;
     }
+    let stored = stored_metadata(&metadata);
     sqlx::query("INSERT INTO messages(conversation_id,role,text,metadata) VALUES ($1,'user',$2,'{}'),($1,'assistant',$3,$4)")
-        .bind(id).bind(text).bind(&answer).bind(&metadata).execute(&mut *tx).await?;
+        .bind(id).bind(text).bind(&answer).bind(stored).execute(&mut *tx).await?;
     sqlx::query("UPDATE conversations SET touched_at=now(),current_draft=CASE WHEN $3 THEN NULL ELSE COALESCE($2,current_draft) END WHERE id=$1")
         .bind(id).bind(next_draft).bind(reopen_discussion).execute(&mut *tx).await?;
+    memory_context::schedule(&mut tx, id).await?;
     tx.commit().await?;
     metadata["text"] = json!(answer);
     metadata["conversation_id"] = json!(id);
     Ok(metadata)
 }
 
+fn stored_metadata(metadata: &Value) -> Value {
+    let mut stored = metadata.clone();
+    if let Some(data) = stored
+        .get_mut("tool")
+        .and_then(|tool| tool.get_mut("data"))
+        .and_then(Value::as_object_mut)
+    {
+        data.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "source" | "as_of" | "filters" | "count" | "total_cents"
+            )
+        });
+    }
+    stored
+}
+
 const REQUEST_CATALOG_DRAFT: &str = "gerar rascunho do catálogo";
+
+fn fix_request(text: &str) -> Option<(Option<&str>, Option<&str>)> {
+    let (command, reason) = [" porque ", " pois ", ":"]
+        .into_iter()
+        .filter_map(|delimiter| text.match_indices(delimiter).next())
+        .min_by_key(|(index, _)| *index)
+        .map_or((text, ""), |(index, delimiter)| {
+            (&text[..index], &text[index + delimiter.len()..])
+        });
+    let lower = command.to_lowercase();
+    if !lower.contains("to fix")
+        || !["coloc", "mov", "jog", "mand", "envi", "pass", "to fix"]
+            .iter()
+            .any(|verb| {
+                lower
+                    .trim_start_matches("pode ")
+                    .trim_start()
+                    .starts_with(verb)
+            })
+    {
+        return None;
+    }
+    let reference = command
+        .split(|character: char| !character.is_ascii_alphanumeric() && character != '-')
+        .find(|word| {
+            word.split_once('-').is_some_and(|(prefix, code)| {
+                matches!(prefix.to_ascii_uppercase().as_str(), "REV" | "DEV" | "REQ")
+                    && !code.is_empty()
+                    && code.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        });
+    Some((
+        reference,
+        (!reason.trim().is_empty()).then_some(reason.trim()),
+    ))
+}
+
+pub fn requests_draft(text: &str) -> bool {
+    let words = text.to_lowercase();
+    let names = ["rascunh", "proposta", "especificaç", "especificac"];
+    let actions = [
+        "ger", "cri", "prepar", "escrev", "redig", "mont", "edit", "alter", "atualiz", "revis",
+        "ajust", "refin", "formaliz", "consolid", "faz",
+    ];
+    let terms: Vec<_> = words
+        .split(|character: char| !character.is_alphabetic())
+        .collect();
+    terms
+        .iter()
+        .any(|word| names.iter().any(|name| word.starts_with(name)))
+        && terms
+            .iter()
+            .any(|word| actions.iter().any(|action| word.starts_with(action)))
+}
 
 fn confirms_proposal(words: &str) -> bool {
     let request = words
@@ -496,6 +721,7 @@ pub async fn tool_call(
         user_id: user.id.to_string(),
         area: area.into(),
         branches: user.branches.clone(),
+        all_read_tools: user.role == "keyuser" || user.admin(),
         exp: Utc::now().timestamp() + 60,
     };
     let token = enterprise_mcp::issue_token(&app.mcp_secret, &identity);
@@ -580,29 +806,121 @@ async fn erp(
 }
 
 pub async fn context(app: &App, id: Uuid) -> ApiResult<Vec<Value>> {
-    Ok(messages(app, id)
-        .await?
+    let history = sqlx::query_as::<_, (i64,String,String)>(
+        "(SELECT id,role,text FROM messages WHERE conversation_id=$1
+         AND id>COALESCE((SELECT through_id FROM chat_checkpoints WHERE conversation_id=$1),0)
+         ORDER BY id DESC LIMIT $2)
+         UNION (SELECT id,role,text FROM messages WHERE conversation_id=$1 AND role='user' ORDER BY id LIMIT 1)
+         ORDER BY id",
+    ).bind(id).bind(memory_context::RECENT_MESSAGES).fetch_all(&app.db);
+    let draft = sqlx::query_as::<_, (i64, Value)>(
+        "SELECT id,metadata#>'{draft,spec}' FROM messages WHERE conversation_id=$1
+         AND metadata#>>'{draft,spec,review_only}'='true' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&app.db);
+    let (history, draft) = tokio::try_join!(history, draft)?;
+    Ok(build_context(history, draft, memory_context::RECENT_BYTES))
+}
+
+fn build_context(
+    mut messages: Vec<(i64, String, String)>,
+    draft: Option<(i64, Value)>,
+    byte_limit: usize,
+) -> Vec<Value> {
+    let mut context = Vec::new();
+    let mut remaining = byte_limit;
+    if let Some(index) = messages.iter().position(|message| message.1 == "user") {
+        let origin = messages.remove(index);
+        if let Some(next) = remaining.checked_sub(origin.2.len() + 32) {
+            remaining = next;
+            context.push(origin);
+        }
+    }
+    if let Some((id, spec)) = draft {
+        let details: serde_json::Map<_, _> = [
+            "title",
+            "objective",
+            "scope",
+            "acceptance_criteria",
+            "dependencies",
+            "build_checks",
+        ]
         .into_iter()
-        .rev()
-        .take(12)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|message| {
-            let mut content = message["text"].as_str().unwrap_or_default().to_owned();
-            let spec = &message["draft"]["spec"];
-            if spec["review_only"] == true {
-                content.push_str("\nRascunho anterior para revisão: ");
-                content.push_str(&spec.to_string());
-            }
-            json!({"role":message["role"],"content":content})
+        .filter_map(|field| {
+            spec.get(field)
+                .map(|value| (field.to_owned(), value.clone()))
         })
-        .collect())
+        .collect();
+        let content = format!(
+            "Último rascunho registrado. Considere ajustes posteriores do usuário.\n{}",
+            Value::Object(details)
+        );
+        if let Some(next) = remaining.checked_sub(content.len() + 32) {
+            remaining = next;
+            messages.retain(|message| message.0 != id);
+            context.push((id, "assistant".into(), content));
+        }
+    }
+    for message in messages.into_iter().rev() {
+        let Some(next) = remaining.checked_sub(message.2.len() + 32) else {
+            break;
+        };
+        remaining = next;
+        context.push(message);
+    }
+    context.sort_unstable_by_key(|message| message.0);
+    context
+        .into_iter()
+        .map(|(_, role, content)| json!({"role":role,"content":content}))
+        .collect()
 }
 
 #[cfg(test)]
 mod proposal_tests {
     use super::*;
+
+    #[test]
+    fn drafting_requires_an_explicit_request() {
+        assert!(!requests_draft(
+            "Ai o que eu pensei: criamos uma subárea chamada NF"
+        ));
+        assert!(!requests_draft(
+            "E aí a dashboard consultaria os dados direto do banco, certo?"
+        ));
+        assert!(requests_draft(
+            "Pode só editar a proposta pra deixar igual sugeriu?"
+        ));
+        assert!(requests_draft(
+            "Você pode montar um rascunho sobre o que conversamos?"
+        ));
+    }
+
+    #[test]
+    fn retains_many_turns_and_prioritizes_origin_latest_draft_and_recent_changes() {
+        let messages: Vec<_> = (1..=40)
+            .map(|id| {
+                (
+                    id,
+                    if id % 2 == 1 { "user" } else { "assistant" }.into(),
+                    format!("Ajuste {id} — NF"),
+                )
+            })
+            .collect();
+        let full = build_context(messages.clone(), None, memory_context::RECENT_BYTES);
+        assert_eq!(full.len(), 40);
+        assert_eq!(full[4]["content"], "Ajuste 5 — NF");
+        let bounded = build_context(
+            messages,
+            Some((10, json!({"scope":["Pizza"],"title":"NF","nonce":"omit"}))),
+            290,
+        );
+        assert_eq!(bounded[0]["content"], "Ajuste 1 — NF");
+        assert!(bounded[1]["content"].as_str().unwrap().contains("Pizza"));
+        assert!(!bounded[1]["content"].as_str().unwrap().contains("nonce"));
+        assert_eq!(bounded.last().unwrap()["content"], "Ajuste 40 — NF");
+        assert!(bounded.len() < 40);
+    }
 
     #[test]
     fn approval_does_not_request_another_draft() {

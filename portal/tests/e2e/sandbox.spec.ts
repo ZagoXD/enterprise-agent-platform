@@ -58,14 +58,38 @@ test('consults real MCP from the browser and enforces area, branch and CSRF inde
   await expect(page.getByRole('log').getByText(/Fonte SF2/)).toBeVisible()
 
   await message(page, 'Quantas notas fiscais foram emitidas hoje na filial 02?')
-  await expect(page.getByRole('alert')).toBeVisible()
+  await expect(page.getByRole('log').getByText('MCP', { exact: true })).toHaveCount(2)
   const denied = await page.request.post('/api/erp/count_invoices', {
-    data: { ...filters, branch_id: '02' }, headers: { 'X-CSRF-Token': session.csrf },
+    data: { ...filters, branch_id: '99' }, headers: { 'X-CSRF-Token': session.csrf },
   })
   expect(denied.status()).toBe(403)
   await page.goto('/#/area/rh')
   await expect(page.getByText('Acesso restrito', { exact: true })).toBeVisible()
   expect((await page.request.get('/api/areas/rh')).status()).toBe(403)
+})
+
+test('scrolls the Hub horizontally from the header and vertically inside one column', async ({ page }) => {
+  await signIn(page, 'ti.admin')
+  await page.setViewportSize({ width: 1100, height: 760 })
+  await page.route('**/api/tasks', (route) => route.fulfill({ json: {
+    tasks: Array.from({ length: 32 }, (_, index) => ({
+      id: String(index), code: 'REV-' + index, title: 'Tarefa de teste ' + index,
+      area: 'comercial', status: 'DRAFT', kind: 'design_review', mode: 'mock',
+      priority: 'normal', updated_at: '2026-01-01T12:00:00Z',
+    })),
+  } }))
+  await page.goto('/#/hub')
+  const board = page.getByLabel('Quadro de tarefas')
+  const column = page.getByLabel('Tarefas em Rascunho')
+  await expect(column.getByText('Tarefa de teste 0', { exact: true })).toBeVisible()
+  await column.getByText('Tarefa de teste 0', { exact: true }).hover()
+  await page.mouse.wheel(0, 400)
+  await expect.poll(() => column.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
+  expect(await board.evaluate((element) => element.scrollLeft)).toBe(0)
+  await page.getByRole('heading', { name: 'Rascunho', exact: true }).hover()
+  await page.mouse.wheel(0, 450)
+  await expect.poll(() => board.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0)
+  expect(await board.evaluate((element) => element.clientHeight)).toBeLessThan(650)
 })
 
 test('sends Comercial and Compras proposals in separate sessions and observes mock integration', async ({ page, browser, baseURL }) => {
@@ -141,7 +165,7 @@ test('confirms a memory, persists it across reload and authorizes private file a
   await expect(entry.getByText('Confirmada', { exact: true })).toBeVisible()
   await page.reload()
   await expect(entry.getByText('Confirmada', { exact: true })).toBeVisible()
-  await entry.getByRole('button', { name: 'Excluir memória' }).click()
+  await entry.getByRole('button', { name: 'Esquecer' }).click()
   await entry.getByRole('button', { name: 'Confirmar exclusão' }).click()
   await expect(entry).toHaveCount(0)
 

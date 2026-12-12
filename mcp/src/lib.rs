@@ -159,7 +159,7 @@ async fn handle_mcp(
         }
         "ping" => empty_object(),
         "tools/list" => json!({"tools": catalog().into_iter().filter(|tool| {
-            tool["name"].as_str().is_some_and(|name| query::allowed(&identity.area, name))
+            identity.all_read_tools || tool["name"].as_str().is_some_and(|name| query::allowed(&identity.area, name))
         }).collect::<Vec<_>>()}),
         "tools/call" => {
             let Ok(params) = serde_json::from_value::<ToolParams>(params) else {

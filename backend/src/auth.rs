@@ -233,12 +233,20 @@ async fn load(app: &App, hash: &str) -> ApiResult<Session> {
     let user = sqlx::query_as::<_, User>("SELECT u.id,u.name,u.username,u.role,u.area,u.branches
         FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token_hash=$1 AND s.expires_at>now() AND u.active")
         .bind(hash).fetch_optional(&app.db).await?;
-    let (Some(csrf), Some(user)) = (csrf, user) else {
+    let (Some(csrf), Some(mut user)) = (csrf, user) else {
         return Err(ApiError(
             StatusCode::UNAUTHORIZED,
             "Sessão expirada ou revogada.",
         ));
     };
+    if user.role == "keyuser" {
+        user.branches = crate::mirror::branches().await.map_err(|_| {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Cadastro de filiais indisponível.",
+            )
+        })?;
+    }
     Ok(Session {
         user,
         csrf,

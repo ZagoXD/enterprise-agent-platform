@@ -176,7 +176,7 @@ fn args<T: DeserializeOwned>(arguments: Value) -> Result<T, ToolError> {
 }
 
 fn authorize_branch(identity: &Identity, branch: &str) -> Result<(), ToolError> {
-    if !matches!(branch, "01" | "02" | "03") {
+    if !crate::auth::valid_branch_id(branch) {
         return Err(INVALID);
     }
     if !identity.branches.iter().any(|allowed| allowed == branch) {
@@ -192,7 +192,7 @@ pub(crate) async fn call(
     arguments: Value,
     now: DateTime<Utc>,
 ) -> Result<Value, ToolError> {
-    if !allowed(&identity.area, tool) {
+    if !identity.all_read_tools && !allowed(&identity.area, tool) {
         return Err(FORBIDDEN);
     }
     let mut value = tokio::time::timeout(

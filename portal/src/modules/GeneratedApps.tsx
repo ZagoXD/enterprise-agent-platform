@@ -1,7 +1,7 @@
-import { useCallback } from 'react'
+import { useCallback, useState } from 'react'
 import { BarChart3, Clock, FolderOpen, Hash } from 'lucide-react'
 import { areaNames } from '../areas'
-import { query } from '../api'
+import { download, query } from '../api'
 import { brl, number, shortDate } from '../model'
 import { ArrowLink, Badge, DataTable, Empty, ErrorBox, Loading, PageHead, SectionHead, Stat, useQuery } from '../shared'
 import { useWorkspace } from '../workspace'
@@ -17,6 +17,7 @@ type Widget = {
   category: string
   value: string
   format: 'number' | 'brl'
+  branch_comparison?: boolean
 }
 
 type GeneratedAppDefinition = {
@@ -25,10 +26,11 @@ type GeneratedAppDefinition = {
   default_days: number | null
   refresh_seconds: number
   widgets: Widget[]
+  features: Array<'print_pdf' | 'xlsx' | 'theme'>
 }
 
 type Snapshot = { datasets: Record<string, Row[]>; as_of: string }
-type PublishedApp = { id: string; title: string }
+type PublishedApp = { id: string; title: string; replaces_tab?: string | null }
 
 const colors = ['#2f61b8', '#e8a04e', '#1f8b74', '#7454bc', '#d06280', '#61728a', '#9b5d43', '#668d35']
 const statusLabels: Record<string, string> = { issued: 'Válidas', valid: 'Válidas', cancelled: 'Canceladas', canceled: 'Canceladas' }
@@ -113,23 +115,58 @@ function WidgetView({ widget, rows }: { widget: Widget; rows: Row[] }) {
 
 function AppData({ path, definition }: { path: string; definition: GeneratedAppDefinition }) {
   const { api, session } = useWorkspace()
-  const { filters, apply } = useFilters((definition.default_days ?? 30) - 1)
+  const allBranches = session.branches.length > 1
+  const { filters, apply } = useFilters((definition.default_days ?? 30) - 1, true, allBranches)
   const branches = session.branches.map((id) => ({ id, name: 'Filial ' + id }))
-  const load = useCallback(() => api.json<Snapshot>(path, 'POST', filters), [api, path, filters])
+  const payload = { ...filters, branch_id: filters.branch_id || null, branch_ids: filters.branch_ids?.length ? filters.branch_ids : undefined }
+  const load = useCallback(() => api.json<Snapshot>(path, 'POST', {
+    ...filters, branch_id: filters.branch_id || null, branch_ids: filters.branch_ids?.length ? filters.branch_ids : undefined,
+  }), [api, path, filters])
   const result = useQuery(load, definition.refresh_seconds * 1_000)
   const snapshot = result.data
+  const [dark, setDark] = useState(false)
+  const [exportError, setExportError] = useState<unknown>()
+  const [exporting, setExporting] = useState(false)
+  const features = definition.features ?? []
+  const selectedCount = payload.branch_ids?.length ?? (payload.branch_id ? 1 : branches.length)
 
-  return <>
-    <FilterBar initial={filters} branches={branches} apply={apply} showDates={definition.default_days !== null}
-      actions={definition.refresh_seconds > 0 && <Badge tone="green"><Clock size={14} /> Atualiza a cada {definition.refresh_seconds}s</Badge>} />
+  async function exportExcel() {
+    setExporting(true)
+    setExportError(undefined)
+    try {
+      await download(api, path + '/xlsx', 'dados.xlsx', payload)
+    } catch (error) {
+      setExportError(error)
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  function printPdf() {
+    document.body.classList.add('printing-generated')
+    try { window.print() } finally { document.body.classList.remove('printing-generated') }
+  }
+
+  return <div className={'generated-area' + (dark ? ' generated-dark' : '')}>
+    <FilterBar initial={filters} branches={branches} apply={apply} compareBranches={allBranches} showDates={definition.default_days !== null}
+      actions={<>
+        {definition.refresh_seconds > 0 && <Badge tone="green"><Clock size={14} /> Atualiza a cada {definition.refresh_seconds}s</Badge>}
+        {features.includes('theme') && <button type="button" className="button" aria-pressed={dark} onClick={() => setDark(!dark)}>Tema escuro</button>}
+        {features.includes('xlsx') && <button type="button" className="button" disabled={exporting || !snapshot} onClick={() => void exportExcel()}>Baixar Excel</button>}
+        {features.includes('print_pdf') && <button type="button" className="button" disabled={!snapshot} onClick={printPdf}>Imprimir / salvar PDF</button>}
+      </>} />
+    {exportError !== undefined && <ErrorBox error={exportError} />}
     {result.pending && <Loading label="Consultando o espelho de dados…" />}
     {result.error !== undefined && <ErrorBox error={result.error} retry={result.reload} />}
     {snapshot && <>
-      <div className="generated-widgets">{definition.widgets.map((widget, index) =>
-        <WidgetView key={index} widget={widget} rows={snapshot.datasets[widget.dataset] ?? []} />)}</div>
+      <div className="generated-report">
+        <h2 className="generated-print-heading">{definition.title} · {filters.date_from} a {filters.date_to}</h2>
+        <div className="generated-widgets">{definition.widgets.map((widget, index) =>
+          (!widget.branch_comparison || selectedCount > 1) && <WidgetView key={index} widget={widget} rows={snapshot.datasets[widget.dataset] ?? []} />)}</div>
+      </div>
       <Freshness source="Espelho Protheus · PostgreSQL" asOf={snapshot.as_of} />
     </>}
-  </>
+  </div>
 }
 
 export function GeneratedApp({ id, withinArea = false }: { id: string; withinArea?: boolean }) {

@@ -30,12 +30,14 @@ function Cost({ task }: { task: Task }) {
 }
 
 function isInTriage(task: Task) {
-  return task.kind === 'design_review' && task.status === 'BACKLOG' && Boolean(task.triage_submitted_at)
+  return task.status === 'BACKLOG' && (task.kind === 'generated_app' ||
+    task.kind === 'design_review' && Boolean(task.triage_submitted_at))
 }
 
 const taskActivityLabels: Record<string, string> = {
+  SPEC_QUEUED: 'Aguardando especificação técnica', SPECIFYING: 'Especificação em execução',
   READY: 'Aguardando um Dev', PLANNING: 'Planejando a execução', DEVELOPING: 'Desenvolvimento em execução',
-  QA_QUEUED: 'Aguardando QA', QA_REVIEW: 'Revisão em execução', CHANGES_REQUESTED: 'Ajustes solicitados pelo QA',
+  QA_QUEUED: 'Aguardando QA', QA_REVIEW: 'Revisão em execução', CHANGES_REQUESTED: 'Aguardando correção',
   PR_OPEN: 'Preparando pull request', CI_RUNNING: 'Acompanhando checks', MERGE_READY: 'Aguardando integração',
   MERGING: 'Confirmando integração',
 }
@@ -46,8 +48,14 @@ const waitingForWorkerLabels: Record<string, string> = {
 }
 
 function ExecutionStatus({ task }: { task: Task }) {
+  if (task.dispatch_held) return <div className="execution-status"><span>Retirada dos bots</span></div>
+  if (task.dispatch_requested_at) return <div className="execution-status"><span>
+    {task.dispatch_worker ? 'Atribuída a ' + workerLabel('dev', task.dispatch_worker) : 'Prioridade na fila dos bots'}
+  </span></div>
   if (isInTriage(task)) {
-    return <div className="execution-status"><span>Aguardando triagem da TI</span></div>
+    return <div className="execution-status"><span>
+      {task.kind === 'generated_app' ? 'Capacidade adicional pendente' : 'Aguardando triagem da TI'}
+    </span></div>
   }
   const activity = task.activity
   const active = activity?.active ?? false
@@ -120,6 +128,19 @@ export function Hub() {
   const [layout, setLayout] = useState<'board' | 'list'>('board')
   const [filters, setFilters] = useState<Filters>({})
   const [creating, setCreating] = useState(false)
+  const [board, setBoard] = useState<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (!board) return
+    function wheel(event: WheelEvent) {
+      if (!(event.target instanceof Element) || !event.target.closest('.kanban-title') ||
+          Math.abs(event.deltaX) >= Math.abs(event.deltaY) || event.ctrlKey) return
+      event.preventDefault()
+      const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? board!.clientWidth : 1
+      board!.scrollLeft += event.deltaY * scale
+    }
+    board.addEventListener('wheel', wheel, { passive: false })
+    return () => board.removeEventListener('wheel', wheel)
+  }, [board])
   const load = useCallback(() => api.json<TaskList>('/tasks' + query(filters)), [api, filters])
   const tasks = useQuery(load, 4_000)
   const rows = tasks.data?.tasks ?? []
@@ -171,13 +192,15 @@ export function Hub() {
       {tasks.error !== undefined && <ErrorBox error={tasks.error} retry={tasks.reload} />}
       {tasks.data && layout === 'board' && <>
         {rows.length === 0 && <div className="board-empty"><p>Nenhuma tarefa nos filtros atuais.</p>{canDevelop(session.role) && <ArrowLink href="#/chat">Discutir uma solicitação</ArrowLink>}</div>}
-        <div className="kanban" aria-label="Quadro de tarefas">
+        <div className="kanban" aria-label="Quadro de tarefas" ref={setBoard} tabIndex={0}>
           {stages.map((stage) => {
             const items = byStage(stage.statuses).filter((task) => (stage.id === 'triage') === isInTriage(task))
             return <section className="kanban-column" key={stage.id} aria-label={stage.title}>
               <div className="kanban-title"><span className={'stage-dot stage-' + stage.tone} /><h3>{stage.title}</h3><Badge>{items.length}</Badge></div>
-              {items.map((task) => <TaskCard task={task} key={task.id} />)}
-              {items.length === 0 && <p className="kanban-empty">Sem tarefas</p>}
+              <div className="kanban-cards" aria-label={'Tarefas em ' + stage.title} tabIndex={0}>
+                {items.map((task) => <TaskCard task={task} key={task.id} />)}
+                {items.length === 0 && <p className="kanban-empty">Sem tarefas</p>}
+              </div>
             </section>
           })}
         </div>
@@ -215,7 +238,8 @@ export function TaskDetail({ id }: { id: string }) {
   const [error, setError] = useState<unknown>()
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
-  const [dialog, setDialog] = useState<'cancel' | 'retry' | 'approve' | ''>('')
+  const [dialog, setDialog] = useState<'cancel' | 'retry' | 'approve' | 'assign' | 'remove' | 'to-fix' | ''>('')
+  const [devWorkers, setDevWorkers] = useState<Worker[]>([])
   const load = useCallback(() => api.json<TaskDetails>('/tasks/' + id), [api, id])
   const detail = useQuery(load, connected ? 15_000 : 3_000)
   const task = detail.data?.task
@@ -257,7 +281,16 @@ export function TaskDetail({ id }: { id: string }) {
   const canSubmit = !generated && !reviewOnly && mayEdit && ['DRAFT', 'BACKLOG'].includes(task.status) && task.nonce
   const stopped = ['DONE', 'FAILED', 'CANCELLED'].includes(task.status)
   const prUrl = task.mode === 'real' ? externalUrl(task.pr_url) : undefined
-  const dialogLabels = { cancel: 'Cancelar tarefa', retry: 'Reprocessar tarefa', approve: 'Autorizar integração' }
+  const admin = isAdmin(session.role)
+  const publishing = ['PR_OPEN', 'CI_RUNNING', 'MERGE_READY'].includes(task.status)
+  const specifying = ['SPEC_QUEUED', 'SPECIFYING'].includes(task.status) || generated && task.status === 'CHANGES_REQUESTED' && !task.technical_plan
+  const canRetry = admin && !task.pr_number && (['BLOCKED', 'FAILED'].includes(task.status) || generated && task.status === 'BACKLOG')
+  const canAssign = admin && ((publishing || specifying) && task.dispatch_held || !task.pr_number && ['READY', 'CHANGES_REQUESTED'].includes(task.status))
+  const canRemove = admin && !task.dispatch_held && (publishing || specifying || !task.pr_number &&
+    ['READY', 'PLANNING', 'DEVELOPING', 'QA_QUEUED', 'QA_REVIEW', 'CHANGES_REQUESTED'].includes(task.status))
+  const canFix = generated && canDevelop(session.role) && (!task.pr_number || task.status === 'DONE') &&
+    ['READY', 'PLANNING', 'DEVELOPING', 'QA_QUEUED', 'QA_REVIEW', 'CHANGES_REQUESTED', 'DONE', 'BLOCKED', 'FAILED'].includes(task.status)
+  const dialogLabels = { cancel: 'Cancelar tarefa', retry: 'Voltar para a fila', approve: 'Autorizar integração', assign: publishing ? 'Retomar publicação' : specifying ? 'Retomar especificação' : 'Atribuir ao Dev', remove: 'Retirar dos bots', 'to-fix': 'Enviar para To fix' }
 
   function edit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -281,8 +314,12 @@ export function TaskDetail({ id }: { id: string }) {
   function decide(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!dialog) return
-    const reason = String(new FormData(event.currentTarget).get('reason')).trim()
-    void action(() => api.json('/tasks/' + id + '/' + dialog, 'POST', { reason }), 'Ação registrada.')
+    const fields = new FormData(event.currentTarget)
+    const reason = String(fields.get('reason')).trim()
+    const dispatch = dialog === 'assign' || dialog === 'remove'
+    const worker_id = fields.get('worker_id') || undefined
+    void action(() => api.json('/tasks/' + id + '/' + (dispatch ? 'dispatch' : dialog), 'POST',
+      dispatch ? { reason, action: dialog, worker_id } : { reason }), 'Ação registrada.')
   }
 
   return <>
@@ -321,6 +358,14 @@ export function TaskDetail({ id }: { id: string }) {
             </form>
           </details>}
         </section>
+        {task.technical_plan && <section className="panel content-panel">
+          <SectionHead title="Plano técnico" />
+          <p>{task.technical_plan.summary}</p>
+          <h3>Implementação</h3>
+          <ol>{task.technical_plan.implementation.map((step, index) => <li key={index}>{step}</li>)}</ol>
+          <h3>Validação</h3>
+          <ul>{task.technical_plan.validation.map((check, index) => <li key={index}>{check}</li>)}</ul>
+        </section>}
         <section className="panel content-panel">
           <SectionHead title="Linha do tempo" action={<Badge tone={connected ? 'green' : 'slate'}><Radio size={14} />{connected ? 'Ao vivo' : 'Consultando'}</Badge>} />
           {detail.data.events.length === 0 && <Empty title="Sem eventos da tarefa" icon={Timer} />}
@@ -371,14 +416,25 @@ export function TaskDetail({ id }: { id: string }) {
             )}>Baixar artefato</button>
           </div>}
         </section>
-        {(mayEdit && !stopped || isAdmin(session.role) && ['BLOCKED', 'FAILED', 'MERGE_READY'].includes(task.status)) && <section className="panel content-panel">
+        {(mayEdit && !stopped || canAssign || canRemove || canFix || canRetry || admin && task.status === 'MERGE_READY') && <section className="panel content-panel">
           <SectionHead title="Ações" />
           <div className="stacked-form">
             {mayEdit && !stopped && <button className="button danger" onClick={() => setDialog('cancel')}>Cancelar tarefa</button>}
-            {isAdmin(session.role) && ['BLOCKED', 'FAILED'].includes(task.status) && <button className="button" onClick={() => setDialog('retry')}>Reprocessar</button>}
+            {canRetry && <button className="button" onClick={() => setDialog('retry')}>
+              {generated && !task.technical_plan ? 'Reprocessar especificação' : 'Voltar para Pronta'}</button>}
+            {canAssign && <button className="button" onClick={() => {
+              setDialog('assign')
+              if (!publishing && !specifying) void api.json<WorkerData>('/admin/workers').then((data) => setDevWorkers(data.workers.filter((worker) => worker.kind === 'dev' && worker.online)))
+                .catch(() => setDevWorkers([]))
+            }}>{dialogLabels.assign}</button>}
+            {canRemove && <button className="button" onClick={() => setDialog('remove')}>Retirar dos bots</button>}
+            {canFix && <button className="button" onClick={() => setDialog('to-fix')}>Enviar para To fix</button>}
             {!generatedLocal && isAdmin(session.role) && task.status === 'MERGE_READY' && <button className="button" onClick={() => setDialog('approve')}>Autorizar integração</button>}
           </div>
           {dialog && <form className="stacked-form confirm-form" onSubmit={decide}><label>Justificativa<input name="reason" maxLength={500} required /></label>
+            {dialog === 'assign' && !publishing && !specifying && <label>Bot<select name="worker_id"><option value="">Primeiro Dev disponível</option>
+              {devWorkers.map((worker) => <option key={worker.id} value={worker.id}>{workerLabel(worker.kind, worker.id)}</option>)}
+            </select></label>}
             <button className="button primary" type="submit" disabled={busy}>{dialogLabels[dialog]}</button><button type="button" className="button" onClick={() => setDialog('')}>Voltar</button>
           </form>}
         </section>}

@@ -120,7 +120,6 @@ struct Dataset {
     source: &'static str,
     date_column: Option<&'static str>,
     description: &'static str,
-    areas: &'static [&'static str],
 }
 
 const DATASETS: &[Dataset] = &[
@@ -129,51 +128,30 @@ const DATASETS: &[Dataset] = &[
         source: "SF2",
         date_column: Some("issued_on"),
         description: "Cabeçalhos válidos ou cancelados por data de emissão. Excluídos logicamente não aparecem. O campo status tem os valores issued e cancelled. Para valor emitido some total_cents apenas de issued. Para contar documentos use count sem coluna.",
-        areas: &[
-            "comercial",
-            "faturamento",
-            "financeiro",
-            "fiscal",
-            "contabilidade",
-            "ti",
-            "direcao",
-        ],
     },
     Dataset {
         name: "customers",
         source: "SA1",
         date_column: None,
         description: "Clientes ativos por filial, com código e nome. Cadastro atual, sem histórico de datas.",
-        areas: &["comercial", "faturamento", "ti", "direcao"],
     },
     Dataset {
         name: "products",
         source: "SB1",
         date_column: None,
         description: "Produtos ativos por filial, com código e nome. Cadastro atual, sem histórico de datas.",
-        areas: &[
-            "comercial",
-            "pricing",
-            "compras",
-            "supply",
-            "logistica",
-            "ti",
-            "direcao",
-        ],
     },
     Dataset {
         name: "purchase_orders",
         source: "SC7",
         date_column: Some("ordered_on"),
         description: "Itens de pedidos de compra por data do pedido. Para contagens, cada registro corresponde a um item.",
-        areas: &["compras", "ti", "direcao"],
     },
     Dataset {
         name: "inventory",
         source: "SB2 e SB1",
         date_column: None,
         description: "Saldo atual por filial e produto. Quantity representa quantidade agregada no instante da consulta.",
-        areas: &["compras", "supply", "logistica", "ti", "direcao"],
     },
 ];
 
@@ -188,22 +166,29 @@ pub fn pool() -> Result<PgPool, MirrorError> {
     POOL.clone()
 }
 
+pub async fn branches() -> Result<Vec<String>, MirrorError> {
+    Ok(
+        sqlx::query_scalar("SELECT id FROM api.branches ORDER BY id")
+            .fetch_all(&pool()?)
+            .await?,
+    )
+}
+
 pub async fn schema(pool: &PgPool, area: &str) -> Result<Value, MirrorError> {
-    let allowed: Vec<_> = DATASETS
-        .iter()
-        .filter(|entry| entry.areas.contains(&area))
-        .collect();
-    let names: Vec<_> = allowed.iter().map(|entry| entry.name).collect();
+    if !crate::auth::AREAS.iter().any(|(code, _)| *code == area) {
+        return Err(MirrorError::Forbidden);
+    }
+    let allowed = DATASETS.iter();
+    let names: Vec<_> = allowed.clone().map(|entry| entry.name).collect();
     let columns = sqlx::query_as::<_, (String, String, String)>(
         "SELECT table_name, column_name, data_type FROM information_schema.columns
-         WHERE table_schema = 'data_app' AND table_name = ANY($1) AND column_name <> 'branch_id'
+         WHERE table_schema = 'data_app' AND table_name = ANY($1)
          ORDER BY table_name, ordinal_position",
     )
     .bind(&names)
     .fetch_all(pool)
     .await?;
     let datasets: Vec<_> = allowed
-        .into_iter()
         .filter_map(|entry| {
             let fields: Vec<_> = columns
                 .iter()
@@ -232,7 +217,7 @@ fn dataset(area: &str, query: &Query) -> Result<&'static Dataset, MirrorError> {
         .iter()
         .find(|entry| entry.name == query.table)
         .ok_or(MirrorError::Invalid)?;
-    if !entry.areas.contains(&area) {
+    if !crate::auth::AREAS.iter().any(|(code, _)| *code == area) {
         return Err(MirrorError::Forbidden);
     }
     Ok(entry)
@@ -256,6 +241,13 @@ pub fn columns(query: &Query) -> Vec<&str> {
         .map(|item| item.alias.as_str())
         .chain(query.measures.iter().map(|item| item.alias.as_str()))
         .collect()
+}
+
+pub fn is_branch_dimension(query: &Query, alias: &str) -> bool {
+    query
+        .dimensions
+        .iter()
+        .any(|dimension| dimension.column == "branch_id" && dimension.alias == alias)
 }
 
 pub fn has_date(area: &str, query: &Query) -> Result<bool, MirrorError> {
@@ -310,7 +302,7 @@ pub fn sql(area: &str, query: &Query) -> Result<String, MirrorError> {
     }
 
     let mut statement = format!(
-        "SELECT to_jsonb(result) FROM (SELECT {} FROM data_app.{} WHERE \"branch_id\" = $1",
+        "SELECT to_jsonb(result) FROM (SELECT {} FROM data_app.{} WHERE \"branch_id\" = ANY($1)",
         fields.join(", "),
         identifier(entry.name)?,
     );
@@ -366,12 +358,17 @@ pub async fn run(
     pool: &PgPool,
     area: &str,
     query: &Query,
-    branch: &str,
+    branches: &[String],
     from: NaiveDate,
     to: NaiveDate,
 ) -> Result<Vec<Value>, MirrorError> {
-    // The authenticated caller must verify the branch against the session before this call.
-    if !(0..90).contains(&(to - from).num_days()) || branch.trim().is_empty() || branch.len() > 16 {
+    // The authenticated caller resolves and checks all selected branches.
+    if !(0..90).contains(&(to - from).num_days())
+        || branches.is_empty()
+        || branches
+            .iter()
+            .any(|branch| branch.trim().is_empty() || branch.len() > 16)
+    {
         return Err(MirrorError::Invalid);
     }
     let statement = sql(area, query)?;
@@ -383,7 +380,7 @@ pub async fn run(
     sqlx::query("SET LOCAL statement_timeout = '3s'")
         .execute(&mut *tx)
         .await?;
-    let mut execution = sqlx::query_scalar::<_, Value>(&statement).bind(branch);
+    let mut execution = sqlx::query_scalar::<_, Value>(&statement).bind(branches);
     if entry.date_column.is_some() {
         execution = execution.bind(from).bind(to);
     }
@@ -414,16 +411,17 @@ mod tests {
         let query = serde_json::from_value(invoice_plan()).unwrap();
         let result = sql("comercial", &query).unwrap();
         assert_eq!(columns(&query), ["day", "quantity"]);
-        assert!(result.contains("FROM data_app.\"invoices\" WHERE \"branch_id\" = $1 AND \"issued_on\" BETWEEN $2 AND $3"));
+        assert!(result.contains("FROM data_app.\"invoices\" WHERE \"branch_id\" = ANY($1) AND \"issued_on\" BETWEEN $2 AND $3"));
         assert!(result.contains("\"status\"::text = $4 GROUP BY 1 ORDER BY \"day\" ASC LIMIT 500"));
         assert!(!result.contains("issued'"));
     }
 
     #[test]
-    fn rejects_cross_area_queries_and_unsafe_identifiers() {
+    fn reads_shared_data_but_rejects_unknown_areas_and_unsafe_identifiers() {
         let mut plan = invoice_plan();
         let query = serde_json::from_value(plan.clone()).unwrap();
-        assert_eq!(validate("rh", &query), Err(MirrorError::Forbidden));
+        assert_eq!(validate("rh", &query), Ok(()));
+        assert_eq!(validate("other", &query), Err(MirrorError::Forbidden));
         plan["measures"][0]["alias"] = json!("quantity\";delete");
         let query = serde_json::from_value(plan).unwrap();
         assert_eq!(validate("comercial", &query), Err(MirrorError::Invalid));

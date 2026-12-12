@@ -11,6 +11,7 @@ type AssistantInfo = {
   mode: string
   model: string | null
   approved_documents: number
+  history?: { bytes: number; checkpoints: number; queued: number }
   memory_counts: { area: string; scope: string; status: string; count: number }[]
   shared_memories: { id: string; area: string; scope: string; body: string; updated_at: string }[]
 }
@@ -33,6 +34,9 @@ export function AssistantAdmin() {
       <div className="stat-grid">
         <Stat label="Modelo do assistente" value={data.mode === 'mock' ? 'Simulado' : data.model || 'A definir'} caption={data.mode === 'mock' ? 'Modo mock' : 'OpenAI'} icon={Brain} />
         <Stat label="Documentos aprovados" value={data.approved_documents} caption="Playbook" icon={BookOpen} tone="green" />
+        {data.history && <Stat label="Histórico e memória"
+          value={new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 2, style: 'unit', unit: 'megabyte' }).format(data.history.bytes / 1_000_000)}
+          caption={data.history.checkpoints + ' chats resumidos · ' + data.history.queued + ' na fila'} icon={ClipboardList} />}
       </div>
       <section className="panel content-panel">
         <SectionHead title="Memória por área" />

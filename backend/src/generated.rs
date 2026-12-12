@@ -2,8 +2,9 @@ use crate::{ApiError, ApiResult, auth::Session, bad, forbidden, mirror, missing}
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query},
-    http::StatusCode,
-    routing::get,
+    http::{StatusCode, header},
+    response::IntoResponse,
+    routing::{get, post},
 };
 use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,18 @@ pub struct Application {
     refresh_seconds: u32,
     widgets: Vec<Widget>,
     datasets: Vec<Dataset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    features: Vec<Feature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaces_tab: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+enum Feature {
+    PrintPdf,
+    Xlsx,
+    Theme,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,6 +76,8 @@ pub struct BuildChecks {
     required_widgets: Vec<WidgetKind>,
     default_days: Option<i64>,
     refresh_seconds: Option<u32>,
+    #[serde(default)]
+    branch_comparison: bool,
 }
 
 impl BuildChecks {
@@ -153,6 +168,8 @@ pub fn output_schema() -> Value {
         ("title", text()),
         ("default_days", json!({"type":["integer","null"]})),
         ("refresh_seconds", json!({"type":"integer"})),
+        ("features", list(choices(&["print_pdf", "xlsx", "theme"]))),
+        ("replaces_tab", json!({"type":["string","null"]})),
         ("widgets", list(widget)),
         (
             "datasets",
@@ -160,7 +177,10 @@ pub fn output_schema() -> Value {
         ),
     ]);
     object(&[
-        ("outcome", choices(&["success", "blocked"])),
+        (
+            "outcome",
+            choices(&["success", "blocked", "needs_platform"]),
+        ),
         ("summary", text()),
         ("app", json!({"anyOf":[manifest,{"type":"null"}]})),
     ])
@@ -173,11 +193,36 @@ fn label(value: &str) -> bool {
 impl Application {
     fn check_requirements(&self, task: &Value) -> Result<(), &'static str> {
         let value = &task["spec"]["build_checks"];
-        if value.is_null() {
-            return Ok(());
-        }
-        let checks: BuildChecks = serde_json::from_value(value.clone())
+        let checks: Option<BuildChecks> = serde_json::from_value(value.clone())
             .map_err(|_| "Os critérios automáticos da proposta são inválidos")?;
+        let legacy_comparison = value.get("branch_comparison").is_none()
+            && task["spec"]["acceptance_criteria"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|criterion| {
+                    let criterion = criterion.to_lowercase();
+                    criterion.contains("comparação por filial")
+                        || criterion.contains("comparação entre filiais")
+                });
+        if (legacy_comparison
+            || checks
+                .as_ref()
+                .is_some_and(|checks| checks.branch_comparison))
+            && !self.widgets.iter().any(|widget| {
+                widget.kind == WidgetKind::Bar
+                    && self.datasets.iter().any(|dataset| {
+                        dataset.id == widget.dataset
+                            && mirror::is_branch_dimension(&dataset.query, &widget.category)
+                    })
+            })
+        {
+            return Err("A proposta exige uma comparação por filial com agrupamento em branch_id");
+        }
+        let Some(checks) = checks else {
+            return Ok(());
+        };
         if checks
             .default_days
             .is_some_and(|days| self.default_days != Some(days))
@@ -213,8 +258,16 @@ impl Application {
             || !(self.refresh_seconds == 0 || (15..=300).contains(&self.refresh_seconds))
             || !(1..=8).contains(&self.widgets.len())
             || !(1..=6).contains(&self.datasets.len())
+            || self.features.iter().collect::<HashSet<_>>().len() != self.features.len()
         {
             return Err("A definição contém título, período, atualização ou layout inválido");
+        }
+        if self
+            .replaces_tab
+            .as_deref()
+            .is_some_and(|tab| !editable_tabs(area).contains(&tab))
+        {
+            return Err("A aba indicada não é uma tela de dados editável desta área");
         }
         let mut ids = HashSet::new();
         let mut statements = Vec::new();
@@ -273,7 +326,7 @@ impl Application {
                 pool,
                 area,
                 &dataset.query,
-                &filters.branch_id,
+                &filters.branch_ids,
                 filters.date_from,
                 filters.date_to,
             )
@@ -313,6 +366,24 @@ impl Application {
     }
 }
 
+fn editable_tabs(area: &str) -> &'static [&'static str] {
+    match area {
+        "comercial" => &["invoices", "customers", "dashboard"],
+        "faturamento" | "fiscal" => &["invoices"],
+        "compras" => &["orders"],
+        "supply" => &["inventory", "products"],
+        _ => &[],
+    }
+}
+
+pub fn previous_application(artifact: &Value) -> Value {
+    verified(artifact).map_or(Value::Null, |source| json!(source.app))
+}
+
+pub fn authoring_tabs(area: &str) -> &'static [&'static str] {
+    editable_tabs(area)
+}
+
 fn path(area: &str, id: Uuid) -> String {
     format!("portal/extensions/{area}/{id}.json")
 }
@@ -348,9 +419,17 @@ fn verified(artifact: &Value) -> Option<Source> {
         return None;
     }
     let source: Source = serde_json::from_str(content).ok()?;
+    let sql = source.app.validate(&source.area).ok()?;
+    let legacy_sql = || {
+        sql.iter()
+            .map(|statement| {
+                statement.replace("WHERE \"branch_id\" = ANY($1)", "WHERE \"branch_id\" = $1")
+            })
+            .eq(source.sql.iter().cloned())
+    };
     if source.schema_version != 1
         || artifact["path"] != path(&source.area, source.task_id)
-        || source.app.validate(&source.area).ok()? != source.sql
+        || (sql != source.sql && !legacy_sql())
     {
         return None;
     }
@@ -438,7 +517,9 @@ pub async fn verify_directory(root: &FsPath, live_data: bool) -> Result<(), Stri
             .date_naive();
         for (id, source) in &sources {
             let filters = Filters {
-                branch_id: "01".into(),
+                branch_ids: mirror::branches()
+                    .await
+                    .map_err(|error| error.to_string())?,
                 date_from: today
                     - chrono::Duration::days(source.app.default_days.unwrap_or(30) - 1),
                 date_to: today,
@@ -465,14 +546,14 @@ pub async fn check(
         return Err("O código pertence a outra tarefa ou área");
     }
     source.app.check_requirements(task)?;
-    let branch = branches
-        .first()
-        .ok_or("O solicitante não tem filial autorizada")?;
+    if branches.is_empty() {
+        return Err("O solicitante não tem filial autorizada");
+    }
     let today = Utc::now()
         .with_timezone(&chrono_tz::America::Sao_Paulo)
         .date_naive();
     let filters = Filters {
-        branch_id: branch.clone(),
+        branch_ids: branches.to_vec(),
         date_from: today - chrono::Duration::days(source.app.default_days.unwrap_or(30) - 1),
         date_to: today,
     };
@@ -484,7 +565,16 @@ pub async fn check(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Filters {
-    branch_id: String,
+    branch_ids: Vec<String>,
+    date_from: NaiveDate,
+    date_to: NaiveDate,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DataFilters {
+    branch_id: Option<String>,
+    branch_ids: Option<Vec<String>>,
     date_from: NaiveDate,
     date_to: NaiveDate,
 }
@@ -498,6 +588,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route("/api/generated-apps", get(list))
         .route("/api/generated-apps/{id}", get(definition).post(data))
+        .route("/api/generated-apps/{id}/xlsx", post(export_xlsx))
 }
 
 const UNAVAILABLE: ApiError = ApiError(
@@ -506,14 +597,13 @@ const UNAVAILABLE: ApiError = ApiError(
 );
 
 async fn published(pool: &PgPool, session: &Session, id: Uuid) -> ApiResult<Source> {
-    let task: Option<Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(t) FROM tasks t WHERE id=$1 AND kind='generated_app' AND status='DONE' AND artifact->>'sha256'=qa_hash",
+    let artifact: Option<Value> = sqlx::query_scalar(
+        "SELECT published_artifact FROM tasks WHERE id=$1 AND kind='generated_app' AND published_artifact IS NOT NULL",
     ).bind(id).fetch_optional(pool).await?;
-    if let Some(task) = task {
-        session
-            .user
-            .area(task["area"].as_str().ok_or_else(missing)?)?;
-        return task_source(&task).ok_or_else(missing);
+    if let Some(artifact) = artifact {
+        let source = verified(&artifact).ok_or_else(missing)?;
+        session.user.area(&source.area)?;
+        return Ok(source);
     }
     let source = installed().get(&id).ok_or_else(missing)?;
     session.user.area(&source.area)?;
@@ -526,17 +616,22 @@ async fn list(
     Query(filter): Query<AppList>,
 ) -> ApiResult<Json<Value>> {
     session.user.area(&filter.area)?;
-    let mut apps: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('id',id,'title',title) FROM tasks
-        WHERE area=$1 AND kind='generated_app' AND status='DONE' AND artifact->>'sha256'=qa_hash
+    let artifacts: Vec<Value> = sqlx::query_scalar(
+        "SELECT published_artifact FROM tasks
+        WHERE area=$1 AND kind='generated_app' AND published_artifact IS NOT NULL
         ORDER BY updated_at DESC LIMIT 100",
     )
     .bind(&filter.area)
     .fetch_all(&pool)
     .await?;
+    let mut apps: Vec<Value> = artifacts.iter().filter_map(verified)
+        .map(|source| json!({"id":source.task_id,"title":source.app.title,"replaces_tab":source.app.replaces_tab}))
+        .collect();
     for (id, source) in installed() {
         if source.area == filter.area && !apps.iter().any(|entry| entry["id"] == id.to_string()) {
-            apps.push(json!({"id":id,"title":source.app.title}));
+            apps.push(
+                json!({"id":id,"title":source.app.title,"replaces_tab":source.app.replaces_tab}),
+            );
         }
     }
     Ok(Json(json!({"apps":apps})))
@@ -548,37 +643,187 @@ async fn definition(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     let source = published(&pool, &session, id).await?;
+    let widgets: Vec<_> = source
+        .app
+        .widgets
+        .iter()
+        .map(|widget| {
+            let mut view = json!(widget);
+            view["branch_comparison"] = json!(
+                source
+                    .app
+                    .datasets
+                    .iter()
+                    .find(|dataset| dataset.id == widget.dataset)
+                    .is_some_and(|dataset| mirror::is_branch_dimension(
+                        &dataset.query,
+                        &widget.category
+                    ))
+            );
+            view
+        })
+        .collect();
     Ok(Json(json!({"title":source.app.title,"area":source.area,
         "default_days":source.app.default_days,"refresh_seconds":source.app.refresh_seconds,
-        "widgets":source.app.widgets})))
+        "widgets":widgets,"features":source.app.features})))
 }
 
 async fn data(
     Extension(pool): Extension<PgPool>,
     Extension(session): Extension<Session>,
     Path(id): Path<Uuid>,
-    Json(filters): Json<Filters>,
+    Json(filters): Json<DataFilters>,
 ) -> ApiResult<Json<Value>> {
     let source = published(&pool, &session, id).await?;
-    if !session.user.branches.contains(&filters.branch_id) {
+    Ok(Json(snapshot(&source, &session, filters).await?))
+}
+
+async fn snapshot(source: &Source, session: &Session, filters: DataFilters) -> ApiResult<Value> {
+    let mut branch_ids = match (filters.branch_id, filters.branch_ids) {
+        (Some(branch), None) => vec![branch],
+        (None, Some(branches)) => branches,
+        (None, None) => session.user.branches.clone(),
+        (Some(_), Some(_)) => return Err(bad("Informe apenas uma seleção de filiais.")),
+    };
+    if branch_ids.is_empty()
+        || branch_ids.len() > session.user.branches.len()
+        || branch_ids
+            .iter()
+            .any(|branch| !session.user.branches.contains(branch))
+    {
         return Err(forbidden());
     }
+    branch_ids.sort_unstable();
+    branch_ids.dedup();
     if !(0..90).contains(&(filters.date_to - filters.date_from).num_days()) {
         return Err(bad("Informe um intervalo de 1 a 90 dias."));
     }
     let mirror = mirror::pool().map_err(|_| UNAVAILABLE)?;
-    Ok(Json(
-        source
-            .app
-            .data(&mirror, &source.area, &filters)
-            .await
-            .map_err(|_| UNAVAILABLE)?,
+    let filters = Filters {
+        branch_ids,
+        date_from: filters.date_from,
+        date_to: filters.date_to,
+    };
+    source
+        .app
+        .data(&mirror, &source.area, &filters)
+        .await
+        .map_err(|_| UNAVAILABLE)
+}
+
+async fn export_xlsx(
+    Extension(pool): Extension<PgPool>,
+    Extension(session): Extension<Session>,
+    Path(id): Path<Uuid>,
+    Json(filters): Json<DataFilters>,
+) -> ApiResult<impl IntoResponse> {
+    let source = published(&pool, &session, id).await?;
+    if !source.app.features.contains(&Feature::Xlsx) {
+        return Err(missing());
+    }
+    let result = snapshot(&source, &session, filters).await?;
+    let bytes = tokio::task::spawn_blocking(move || workbook(&result))
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .map_err(|_| UNAVAILABLE)?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"dados.xlsx\"",
+            ),
+        ],
+        bytes,
     ))
+}
+
+fn workbook(result: &Value) -> Result<Vec<u8>, rust_xlsxwriter::XlsxError> {
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    for (index, (dataset, rows)) in result["datasets"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let sheet = workbook
+            .add_worksheet()
+            .set_name(format!("Dados {}", index + 1))?;
+        sheet.write_string(0, 0, dataset)?;
+        let rows = rows.as_array().map_or(&[][..], Vec::as_slice);
+        let columns: std::collections::BTreeSet<_> = rows
+            .iter()
+            .filter_map(Value::as_object)
+            .flat_map(|row| row.keys())
+            .collect();
+        for (column, key) in columns.into_iter().enumerate() {
+            sheet.write_string(1, column as u16, key)?;
+            for (index, row) in rows.iter().enumerate() {
+                let (y, x) = (index as u32 + 2, column as u16);
+                if let Some(value) = row[key].as_f64() {
+                    sheet.write_number(y, x, value)?;
+                } else if let Some(value) = row[key].as_str() {
+                    sheet.write_string(y, x, value)?;
+                }
+            }
+        }
+    }
+    workbook.save_to_buffer()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a seeded read-only mirror via MCP_TEST_DATABASE_URL"]
+    async fn generated_snapshot_compares_selected_branches() {
+        let url = std::env::var("MCP_TEST_DATABASE_URL").unwrap();
+        let pool = PgPool::connect(&url).await.unwrap();
+        let task = json!({"id":Uuid::new_v4(),"area":"rh",
+            "spec":{"acceptance_criteria":["A comparação por filial deve mostrar o volume."]}});
+        let spec = json!({
+            "title":"Notas por filial","default_days":30,"refresh_seconds":300,"features":["xlsx"],
+            "widgets":[{"kind":"bar","title":"Comparação","dataset":"notes","category":"branch","value":"quantity","format":"number"}],
+            "datasets":[{"id":"notes","query":{"table":"invoices","dimensions":[{"column":"branch_id","alias":"branch","grain":"none"}],
+                "measures":[{"operation":"count","column":null,"alias":"quantity"}],
+                "filters":[{"column":"status","operator":"eq","value":"issued"}],"order_by":[]}}]
+        });
+        let mut wrong = spec.clone();
+        wrong["replaces_tab"] = json!("orders");
+        assert!(artifact(&task, wrong).is_err());
+        let source = verified(&artifact(&task, spec).unwrap()).unwrap();
+        let date = Utc::now()
+            .with_timezone(&chrono_tz::America::Sao_Paulo)
+            .date_naive();
+        let filters = Filters {
+            branch_ids: vec!["01".into(), "03".into()],
+            date_from: date - chrono::Duration::days(30),
+            date_to: date,
+        };
+        let output = source.app.data(&pool, "rh", &filters).await.unwrap();
+        let rows = output["datasets"]["notes"].as_array().unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["branch"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["01", "03"]
+        );
+        assert!(rows.iter().all(|row| row["quantity"].as_i64().unwrap() > 0));
+        let xlsx = workbook(&output).unwrap();
+        assert!(zip::ZipArchive::new(std::io::Cursor::new(xlsx)).is_ok());
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT has_table_privilege(current_user, c.oid, 'INSERT, UPDATE, DELETE') FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='fixture' AND c.relname='sf2'"
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        );
+    }
 
     #[test]
     fn source_matches_approved_widgets_and_timing() {

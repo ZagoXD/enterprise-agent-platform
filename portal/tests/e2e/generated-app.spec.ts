@@ -15,12 +15,13 @@ const definition = {
   widgets: [
     { kind: 'metric', title: 'Valor faturado', dataset: 'totals', category: '', value: 'cents', format: 'brl' },
     { kind: 'bar', title: 'Notas por dia', dataset: 'daily', category: 'day', value: 'total', format: 'number' },
+    { kind: 'bar', title: 'Comparação por filial', dataset: 'branches', category: 'branch', value: 'total', format: 'number', branch_comparison: true },
     { kind: 'pie', title: 'Distribuição por status', dataset: 'states', category: 'status', value: 'total', format: 'number' },
     { kind: 'table', title: 'Resumo detalhado', dataset: 'daily', category: '', value: 'total', format: 'number' },
   ],
 }
 
-type Filters = { branch_id: string; date_from: string; date_to: string }
+type Filters = { branch_id: string | null; branch_ids?: string[]; date_from: string; date_to: string }
 
 for (const { label, viewport } of [
   { label: 'desktop', viewport: { width: 1440, height: 900 } },
@@ -44,13 +45,14 @@ for (const { label, viewport } of [
       if (route.request().method() === 'GET') return route.fulfill({ json: definition })
       const filters = route.request().postDataJSON() as Filters
       reads.push(filters)
-      const firstBranch = filters.branch_id === '01'
+      const allBranches = !filters.branch_ids
       return route.fulfill({
         json: {
           datasets: {
-            totals: [{ cents: firstBranch ? 56125 : 77200 }],
-            daily: [{ day: filters.date_from, total: firstBranch ? 7 : 12, grupo: 'Atacado <Sul>' }],
-            states: [{ status: 'issued', total: firstBranch ? 7 : 12 }, { status: 'cancelled', total: 3 }],
+            totals: [{ cents: allBranches ? 56125 : 77200 }],
+            daily: [{ day: filters.date_from, total: allBranches ? 7 : 12, grupo: 'Atacado <Sul>' }],
+            states: [{ status: 'issued', total: allBranches ? 7 : 12 }, { status: 'cancelled', total: 3 }],
+            branches: (filters.branch_ids ?? ['01', '02', '03']).map((branch) => ({ branch, total: 7 })),
           },
           as_of: referenceDate.toISOString(),
         },
@@ -64,24 +66,30 @@ for (const { label, viewport } of [
     await expect(page.getByText('Atualiza a cada 30s')).toBeVisible()
     await expect(page.getByText(/R\$\s*561,25/)).toBeVisible()
     const bars = page.getByRole('list', { name: 'Notas por dia' })
-    await expect(bars.getByText('13/11/2026')).toBeVisible()
+    await expect(bars.getByText('12/11/2026')).toBeVisible()
     await expect(bars.getByText('7', { exact: true })).toBeVisible()
     await expect(page.getByText('Válidas')).toBeVisible()
     await expect(page.getByText('Canceladas')).toBeVisible()
     await expect(page.locator('.invoice-pie')).toHaveCSS('background-image', /conic-gradient/)
     const table = page.getByRole('table', { name: 'Resumo detalhado' })
     await expect(table.getByRole('cell', { name: 'Atacado <Sul>', exact: true })).toBeVisible()
-    expect(reads.at(-1)).toEqual({ branch_id: '01', date_from: dateKey(29, referenceDate), date_to: dateKey(0, referenceDate) })
+    expect(reads.at(-1)).toEqual({ branch_id: null, date_from: dateKey(30, referenceDate), date_to: dateKey(1, referenceDate) })
+    const comparison = page.getByRole('list', { name: 'Comparação por filial' })
+    await expect(comparison.getByText('01')).toBeVisible()
+    await expect(comparison.getByText('03')).toBeVisible()
 
-    await page.getByLabel('Filial').selectOption('02')
+    await page.getByText('Filiais · 3 selecionadas').click()
+    await page.getByRole('checkbox', { name: 'Filial 01' }).uncheck()
+    await page.getByRole('checkbox', { name: 'Filial 03' }).uncheck()
     await page.getByLabel('De', { exact: true }).fill('2026-11-20')
     await page.getByLabel('Até', { exact: true }).fill('2026-11-26')
     await page.getByRole('button', { name: 'Aplicar filtros' }).click()
     await expect(page.getByText(/R\$\s*772,00/)).toBeVisible()
     await expect(bars.getByText('12', { exact: true })).toBeVisible()
     await expect(table.getByRole('cell', { name: '20/11/2026' })).toBeVisible()
+    await expect(comparison).toHaveCount(0)
 
-    const expectedFilters = { branch_id: '02', date_from: '2026-11-20', date_to: '2026-11-26' }
+    const expectedFilters = { branch_id: null, branch_ids: ['02'], date_from: '2026-11-20', date_to: '2026-11-26' }
     expect(reads.at(-1)).toEqual(expectedFilters)
     const readCount = reads.length
     await page.clock.fastForward(30_001)

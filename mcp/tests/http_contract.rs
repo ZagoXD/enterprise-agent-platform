@@ -21,6 +21,7 @@ impl ClientFixture {
             &Identity {
                 user_id: "contract-demo-user".into(),
                 area: area.into(),
+                all_read_tools: false,
                 branches: branches
                     .iter()
                     .map(|branch| (*branch).to_string())

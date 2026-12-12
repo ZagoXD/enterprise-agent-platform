@@ -2,13 +2,16 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowUp, Bot, ClipboardCheck, FileText, GitPullRequest, History, Plus, Sparkles, StopCircle, X } from 'lucide-react'
 import { query } from './api'
 import { areaNames } from './areas'
-import { readChat, type ChatMessage, type Draft, type ToolResult } from './chatProtocol'
+import { readChat, type ChatMessage, type ContextSource, type Draft, type ToolResult } from './chatProtocol'
 import { brl, dateTime, externalUrl, number, shortDate, statusLabel, statusTone } from './model'
 import { Badge, Empty, ErrorBox, Loading, PageHead, useQuery } from './shared'
 import { canDevelop, useWorkspace } from './workspace'
 
-type Conversation = { id: string; title: string }
-type HistoryResult = { conversations: Conversation[]; messages: ChatMessage[]; conversation_id?: string }
+type Conversation = { id: string; title: string; project_id?: string | null }
+type Project = { id: string; title: string }
+type SummaryNote = { message_id: number; text: string }
+type Summary = { objective: string; decisions: SummaryNote[]; open_items: SummaryNote[]; details: SummaryNote[] }
+type HistoryResult = { conversations: Conversation[]; messages: ChatMessage[]; conversation_id?: string; project_id?: string | null; has_older: boolean; checkpoint?: { through_id: number; summary: Summary } | null }
 type ProposalApproval = { proposal_id: string; proposal_revision: number }
 
 const defaultSuggestions = [
@@ -80,6 +83,12 @@ function GeneratedTaskProgress({ id }: { id: string }) {
   </div>
 }
 
+function contextHref(source: ContextSource) {
+  if (source.kind === 'memory') return '#/memory/' + source.id
+  if (source.kind === 'playbook') return '#/playbook/' + source.area
+  return '#/chat/' + source.area + '/' + source.id
+}
+
 function Message({ message, action, execute = false, track = false }: { message: ChatMessage; action?: () => void; execute?: boolean; track?: boolean }) {
   const own = message.role === 'user'
   return <div className={'message' + (own ? ' user-message' : '')}>
@@ -90,6 +99,17 @@ function Message({ message, action, execute = false, track = false }: { message:
       )}</div>}
       {message.source && <Badge>{message.source === 'openai' ? 'OpenAI' : 'Catálogo do sandbox'}</Badge>}
       {message.tool && <ToolCard tool={message.tool} />}
+      {message.context_sources && message.context_sources.length > 0 && <details className="detail-block">
+        <summary>Contexto consultado</summary>
+        <ul>{message.context_sources.map((source) => <li key={source.kind + ':' + source.id}>
+          <a href={contextHref(source)}>{source.title}</a>
+        </li>)}</ul>
+      </details>}
+      {message.memory_candidate && <div className="tool-card">
+        <strong>Sugestão de memória</strong>
+        <p>{message.memory_candidate.body}</p>
+        <a href={'#/memory/' + message.memory_candidate.id}>Revisar em Memória</a>
+      </div>}
       {message.draft && <DraftCard draft={message.draft} approve={() => action?.()} disabled={!action} execute={execute} />}
       {message.task?.id && <a className="task-link" href={'#/hub/' + message.task.id}><GitPullRequest size={16} />Abrir tarefa {message.task.code ?? ''}</a>}
       {track && message.task?.kind === 'generated_app' && <GeneratedTaskProgress key={message.task.id} id={message.task.id} />}
@@ -97,9 +117,16 @@ function Message({ message, action, execute = false, track = false }: { message:
   </div>
 }
 
-export function Chat({ embedded = false, onClose }: { embedded?: boolean; onClose?: () => void }) {
+export function Chat({ embedded = false, onClose, initialConversation = '' }: { embedded?: boolean; onClose?: () => void; initialConversation?: string }) {
   const { api, area, session } = useWorkspace()
-  const [conversation, setConversation] = useState('')
+  const [conversation, setConversation] = useState(initialConversation)
+  const [temporary, setTemporary] = useState(false)
+  const [projectId, setProjectId] = useState('')
+  const [projectBusy, setProjectBusy] = useState(false)
+  const [projectForm, setProjectForm] = useState(false)
+  const [older, setOlder] = useState<ChatMessage[]>([])
+  const [olderRemaining, setOlderRemaining] = useState<boolean>()
+  const [paging, setPaging] = useState(false)
   const [draftText, setDraftText] = useState('')
   const [local, setLocal] = useState<ChatMessage[] | undefined>()
   const [streaming, setStreaming] = useState('')
@@ -109,13 +136,18 @@ export function Chat({ embedded = false, onClose }: { embedded?: boolean; onClos
   const [historyOpen, setHistoryOpen] = useState(!embedded)
   const controller = useRef<AbortController | null>(null)
   const bottom = useRef<HTMLDivElement>(null)
-  const conversationRef = useRef('')
+  const conversationRef = useRef(initialConversation)
   const mounted = useRef(false)
 
   const load = useCallback(() => api.json<HistoryResult>('/chat' + query({ area, conversation_id: conversation === 'new' ? undefined : conversation })), [api, area, conversation])
   const history = useQuery(load)
-  const messages = local ?? (conversation === 'new' ? [] : history.data?.messages ?? [])
-  const activeConversation = conversation === 'new' ? undefined : conversation || history.data?.conversation_id
+  const loadProjects = useCallback(() => api.json<{ projects: Project[] }>('/chat/projects' + query({ area })), [api, area])
+  const projects = useQuery(loadProjects)
+  const recent = local ?? (conversation === 'new' ? [] : history.data?.messages ?? [])
+  const messages = [...older, ...recent]
+  const activeConversation = temporary || conversation === 'new' ? undefined : conversation || history.data?.conversation_id
+  const activeProject = activeConversation && history.data?.conversation_id === activeConversation ? history.data.project_id ?? '' : projectId
+  const summary = activeConversation && history.data?.conversation_id === activeConversation ? history.data.checkpoint?.summary : undefined
   const latestProposal = messages.map((message) => Boolean(message.draft)).lastIndexOf(true)
   const latestDiscussion = messages.map((message) => Boolean(message.proposal_discussion)).lastIndexOf(true)
   const proposal = latestProposal > latestDiscussion ? messages[latestProposal]?.draft : undefined
@@ -134,22 +166,73 @@ export function Chat({ embedded = false, onClose }: { embedded?: boolean; onClos
 
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: 'nearest' })
-  }, [messages.length, streaming])
+  }, [recent.length, streaming])
 
-  function select(id: string) {
+  function select(id: string, ephemeral = false) {
     conversationRef.current = id === 'new' ? '' : id
     setConversation(id)
+    setTemporary(ephemeral)
+    setProjectId('')
+    setOlder([])
+    setOlderRemaining(undefined)
     setLocal(undefined)
+    setDraftText('')
     setConfirmed(false)
     setError(undefined)
   }
 
+  async function assignProject(id: string) {
+    if (!activeConversation) {
+      setProjectId(id)
+      return
+    }
+    await api.json('/chat/conversations/' + activeConversation + '/project', 'PATCH', { area, project_id: id || null })
+    setProjectId(id)
+    history.reload()
+  }
+
+  async function changeProject(id: string) {
+    setError(undefined)
+    setProjectBusy(true)
+    try { await assignProject(id) }
+    catch (caught) { setError(caught) }
+    finally { setProjectBusy(false) }
+  }
+
+  async function createProject(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const title = String(new FormData(event.currentTarget).get('title') ?? '').trim()
+    if (!title) return
+    setError(undefined)
+    setProjectBusy(true)
+    try {
+      const project = await api.json<Project>('/chat/projects', 'POST', { title, area })
+      await assignProject(project.id)
+      projects.reload()
+      setProjectForm(false)
+    } catch (caught) { setError(caught) }
+    finally { setProjectBusy(false) }
+  }
+
+  async function loadOlder() {
+    const before = messages[0]?.id
+    if (!activeConversation || before == null || paging) return
+    setPaging(true)
+    setError(undefined)
+    try {
+      const page = await api.json<HistoryResult>('/chat' + query({ area, conversation_id: activeConversation, before }))
+      setOlder((current) => [...page.messages, ...current])
+      setOlderRemaining(page.has_older)
+    } catch (caught) { setError(caught) }
+    finally { setPaging(false) }
+  }
+
   async function send(text: string, approval?: ProposalApproval) {
     const value = text.trim()
-    if (!value || controller.current) return
+    if (!value || controller.current || projectBusy || paging) return
     const signal = new AbortController()
     controller.current = signal
-    const previous = messages
+    const previous = recent
     setBusy(true)
     setError(undefined)
     setDraftText('')
@@ -159,14 +242,17 @@ export function Chat({ embedded = false, onClose }: { embedded?: boolean; onClos
       const response = await api.request('/chat', {
         method: 'POST',
         headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json' },
-        body: JSON.stringify({ area, text: value, conversation_id: activeConversation, ...approval }),
+        body: JSON.stringify(temporary ? {
+          area, text: value, temporary: true,
+          temporary_history: previous.slice(-24).map(({ role, text }) => ({ role, text })),
+        } : { area, text: value, conversation_id: activeConversation, project_id: activeConversation ? undefined : projectId || undefined, ...approval }),
         signal: signal.signal,
       })
       const result = await readChat(response, (piece) => {
         if (mounted.current) setStreaming((current) => current + piece)
       })
       if (mounted.current) {
-        if (result.conversation_id !== conversationRef.current) {
+        if (result.conversation_id && result.conversation_id !== conversationRef.current) {
           conversationRef.current = result.conversation_id
           setConversation(result.conversation_id)
         }
@@ -178,7 +264,7 @@ export function Chat({ embedded = false, onClose }: { embedded?: boolean; onClos
         if (!signal.signal.aborted) setError(caught)
         const reload = signal.signal.aborted || Boolean(approval)
         setDraftText(reload ? '' : value)
-        setLocal(reload ? undefined : previous)
+        setLocal(reload && !temporary ? undefined : previous)
         if (reload) history.reload()
       }
     } finally {
@@ -213,17 +299,44 @@ export function Chat({ embedded = false, onClose }: { embedded?: boolean; onClos
     <div className="panel chat-panel">
       <div className="chat-toolbar">
         <button className={'icon-button' + (historyOpen ? ' selected' : '')} title="Histórico" aria-label="Histórico de conversas" aria-pressed={historyOpen} onClick={() => setHistoryOpen(!historyOpen)}><History size={17} /></button>
-        <button className="button compact" disabled={busy} onClick={() => select('new')}><Plus size={16} />Nova conversa</button>
+        <button className="button compact" disabled={busy || paging || projectBusy} onClick={() => select('new')}><Plus size={16} />Nova conversa</button>
+        <button className="button compact" aria-pressed={temporary} disabled={busy || paging || projectBusy}
+          onClick={() => { select('new', !temporary); setProjectForm(false) }}>Chat temporário</button>
         <span className="spacer" /><Badge tone={session.mode.llm === 'mock' ? 'amber' : 'green'}>{session.mode.llm === 'mock' ? 'LLM mock' : 'LLM ativo'}</Badge>
       </div>
       <div className="chat-grid">
         {historyOpen && <aside className="chat-history"><h2>Conversas</h2>
           {history.pending && <Loading />}
           {!history.pending && !history.data?.conversations?.length && <p>Nenhuma conversa recente.</p>}
-          {history.data?.conversations?.map((item) => <button key={item.id} disabled={busy} className={item.id === activeConversation ? 'selected' : ''} onClick={() => select(item.id)}>{item.title || 'Conversa'}</button>)}
+          {history.data?.conversations?.map((item) => <button key={item.id} disabled={busy || paging || projectBusy} className={item.id === activeConversation ? 'selected' : ''} onClick={() => { select(item.id); setProjectForm(false) }}>
+            {item.title || 'Conversa'}{item.project_id && <small className="chat-project-name">{projects.data?.projects.find((project) => project.id === item.project_id)?.title}</small>}
+          </button>)}
         </aside>}
         <div className="chat-thread">
+          {temporary ? <p className="chat-mode-note">Chat temporário. As mensagens ficam nesta sessão.</p> : <div className="chat-project-tools">
+            <label>Projeto <select aria-label="Projeto da conversa" value={activeProject} disabled={busy || projectBusy || paging}
+              onChange={(event) => void changeProject(event.target.value)}>
+              <option value="">Sem projeto</option>
+              {projects.data?.projects.map((project) => <option key={project.id} value={project.id}>{project.title}</option>)}
+            </select></label>
+            <button className="button compact" disabled={busy || projectBusy} onClick={() => setProjectForm(!projectForm)}>Novo projeto</button>
+            {projectForm && <form className="inline-form" onSubmit={(event) => void createProject(event)}>
+              <input name="title" aria-label="Nome do projeto" maxLength={80} minLength={2} required />
+              <button type="submit" className="button compact primary" disabled={busy || projectBusy}>Criar projeto</button>
+            </form>}
+            {summary && <details className="detail-block chat-checkpoint">
+              <summary>Resumo deste chat</summary>
+              {summary.objective && <p>{summary.objective}</p>}
+              {([
+                ['Decisões', summary.decisions], ['Pendências', summary.open_items], ['Detalhes', summary.details],
+              ] as const).map(([label, notes]) => notes.length > 0 && <div key={label}>
+                <strong>{label}</strong><ul>{notes.map((note, index) => <li key={note.message_id + ':' + index}>{note.text}</li>)}</ul>
+              </div>)}
+            </details>}
+          </div>}
           <div className="chat-messages" role="log" aria-label="Mensagens da conversa" aria-live="polite">
+            {activeConversation && (olderRemaining ?? history.data?.has_older) && messages[0]?.id != null &&
+              <button className="button compact" disabled={busy || paging} onClick={() => void loadOlder()}>Carregar mensagens anteriores</button>}
             {history.pending && !messages.length && conversation !== 'new' && <Loading label="Buscando conversa…" />}
             {history.error !== undefined && <ErrorBox error={history.error} retry={history.reload} />}
             {!messages.length && (!history.pending || conversation === 'new') && <div className="chat-intro">
@@ -247,7 +360,7 @@ export function Chat({ embedded = false, onClose }: { embedded?: boolean; onClos
                 }
               }} />
             {busy ? <button type="button" className="button" aria-label="Cancelar resposta" onClick={() => controller.current?.abort()}><StopCircle size={19} /></button> :
-              <button type="submit" className="button primary" disabled={!draftText.trim()} aria-label="Enviar mensagem"><ArrowUp size={20} /></button>}
+              <button type="submit" className="button primary" disabled={!draftText.trim() || projectBusy || paging} aria-label="Enviar mensagem"><ArrowUp size={20} /></button>}
           </form>
         </div>
       </div>

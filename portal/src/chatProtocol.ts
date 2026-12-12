@@ -21,16 +21,19 @@ export type Draft = {
   }
 }
 export type ToolResult = { name: string; data: Record<string, unknown> }
+export type ContextSource = { kind: 'chat' | 'project_chat' | 'memory' | 'playbook'; id: string; title: string; area: string }
 export type ChatResult = {
   text: string
-  conversation_id: string
+  conversation_id: string | null
   draft?: Draft | null
   proposal_discussion?: boolean
   source?: 'openai' | 'catalog'
   task?: { id: string; code?: string; title?: string; status?: string; kind?: string } | null
   tool?: ToolResult | null
+  context_sources?: ContextSource[] | null
+  memory_candidate?: { id: string; body: string; status: string } | null
 }
-export type ChatMessage = Omit<ChatResult, 'conversation_id'> & { id?: string; role: string }
+export type ChatMessage = Omit<ChatResult, 'conversation_id'> & { id?: number; role: string }
 
 export async function readChat(response: Response, onDelta: (text: string) => void): Promise<ChatResult> {
   if (!response.headers.get('content-type')?.includes('text/event-stream')) return response.json()

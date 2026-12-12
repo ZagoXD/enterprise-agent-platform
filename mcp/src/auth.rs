@@ -12,6 +12,8 @@ pub struct Identity {
     pub user_id: String,
     pub area: String,
     pub branches: Vec<String>,
+    #[serde(default)]
+    pub all_read_tools: bool,
     pub exp: i64,
 }
 
@@ -30,7 +32,7 @@ fn new_mac(secret: &str, payload: &str) -> TokenMac {
 }
 
 pub(crate) fn verify(secret: &str, token: &str, now: i64) -> Option<Identity> {
-    if token.len() > 2048 {
+    if token.len() > 4096 {
         return None;
     }
     let (payload, signature) = token.split_once('.')?;
@@ -38,11 +40,8 @@ pub(crate) fn verify(secret: &str, token: &str, now: i64) -> Option<Identity> {
     new_mac(secret, payload).verify_slice(&signature).ok()?;
     let payload = URL_SAFE_NO_PAD.decode(payload).ok()?;
     let identity: Identity = serde_json::from_slice(&payload).ok()?;
-    let valid_scope = identity.branches.len() <= 3
-        && identity
-            .branches
-            .iter()
-            .all(|value| matches!(value.as_str(), "01" | "02" | "03"))
+    let valid_scope = identity.branches.len() <= 100
+        && identity.branches.iter().all(|value| valid_branch_id(value))
         && matches!(
             identity.area.as_str(),
             "direcao"
@@ -68,6 +67,14 @@ pub(crate) fn verify(secret: &str, token: &str, now: i64) -> Option<Identity> {
         .then_some(identity)
 }
 
+pub(crate) fn valid_branch_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 16
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,6 +85,7 @@ mod tests {
             user_id: "demo-user".into(),
             area: "comercial".into(),
             branches: vec!["01".into()],
+            all_read_tools: false,
             exp: 200,
         };
         let signed = issue_token("private", &identity);

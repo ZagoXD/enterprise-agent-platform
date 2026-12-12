@@ -54,8 +54,9 @@ assert.equal(count.timezone, 'America/Sao_Paulo')
 const summary = await (await commercial.call('/erp/invoice_summary', 'POST', { area: 'comercial', ...filters })).json()
 assert.equal(summary.count, count.count)
 assert.ok(Number.isSafeInteger(summary.total_cents))
-await commercial.call('/erp/count_invoices', 'POST', { area: 'comercial', ...filters, branch_id: '02' }, 403)
-await humanResources.call('/erp/count_invoices', 'POST', { area: 'rh', ...filters }, 403)
+await commercial.call('/erp/count_invoices', 'POST', { area: 'comercial', ...filters, branch_id: '02' }, 200)
+await commercial.call('/erp/count_invoices', 'POST', { area: 'comercial', ...filters, branch_id: '99' }, 403)
+await humanResources.call('/erp/count_invoices', 'POST', { area: 'rh', ...filters }, 200)
 await commercial.call('/erp/search_customers', 'POST', { area: 'comercial', query: "' OR TRUE --", limit: 50 })
 const chat = await (await commercial.call('/chat', 'POST', {
   area: 'comercial', text: 'Quantas notas fiscais foram emitidas hoje na filial 01?',

@@ -25,6 +25,8 @@ x-agent: &agent
   <<: *db
   ERP_DATABASE_URL: ${ERP_DATABASE_URL}
   OPENAI_AGENTS_API_KEY: ${OPENAI_AGENTS_API_KEY:-}
+  OPENAI_SPEC_MODEL: ${OPENAI_SPEC_MODEL:-}
+  SPEC_REASONING_EFFORT: ${SPEC_REASONING_EFFORT:-medium}
   OPENAI_DEV_MODEL: ${OPENAI_DEV_MODEL:-}
   OPENAI_QA_MODEL: ${OPENAI_QA_MODEL:-}
   DEV_REASONING_EFFORT: ${DEV_REASONING_EFFORT:-high}
@@ -106,6 +108,7 @@ services:
       APP_URL: ${APP_URL:-http://localhost:8080}
       OPENAI_CHAT_API_KEY: ${OPENAI_CHAT_API_KEY:-}
       OPENAI_CHAT_MODEL: ${OPENAI_CHAT_MODEL:-}
+      CHAT_COMPACTION_LLM: ${CHAT_COMPACTION_LLM:-true}
       MAX_DAILY_COST_USD: ${MAX_DAILY_COST_USD:-10.00}
       MAX_MONTHLY_COST_USD: ${MAX_MONTHLY_COST_USD:-70.00}
     ports:
@@ -124,6 +127,17 @@ services:
       interval: 3s
       timeout: 3s
       retries: 45
+  spec:
+    <<: *core
+    command: [worker, spec]
+    logging: *agent-logging
+    environment: *agent
+    depends_on: *after-portal
+    healthcheck:
+      test: [CMD, enterprise-portal, worker-ready, spec]
+      interval: 10s
+      timeout: 5s
+      retries: 6
   dev:
     <<: *core
     command: [worker, dev]

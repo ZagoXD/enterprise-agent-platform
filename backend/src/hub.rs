@@ -113,6 +113,8 @@ where
         .route("/api/tasks/{id}/approve", post(approve))
         .route("/api/tasks/{id}/cancel", post(cancel))
         .route("/api/tasks/{id}/retry", post(retry))
+        .route("/api/tasks/{id}/dispatch", post(dispatch))
+        .route("/api/tasks/{id}/to-fix", post(to_fix))
         .route("/api/tasks/{id}/events", get(events_feed))
         .route("/api/tasks/{id}/artifact", get(artifact))
         .route("/api/admin/workers", get(admin_workers))
@@ -257,6 +259,7 @@ fn visible(mut task: Value, actor: &Actor) -> Value {
             fields.remove("nonce");
         }
         fields.remove("artifact");
+        fields.remove("published_artifact");
         fields.remove("qa_hash");
     }
     task
@@ -290,6 +293,14 @@ async fn transition(
         .bind(id).bind(from).bind(to).bind(reason).execute(&mut **tx).await?.rows_affected();
     if changed != 1 {
         return Err(CONFLICT);
+    }
+    if to == "DONE" {
+        sqlx::query(
+            "UPDATE tasks SET published_artifact=artifact WHERE id=$1 AND kind='generated_app'",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
     }
     if matches!(to, "DONE" | "FAILED" | "BLOCKED" | "CANCELLED" | "BACKLOG") {
         sqlx::query("DELETE FROM area_locks WHERE owner_task_id=$1")
@@ -585,12 +596,12 @@ pub async fn execute_review(
         id,
         Some(actor.id),
         current,
-        "READY",
-        "Rascunho aprovado para implementação pelos agentes",
+        "SPEC_QUEUED",
+        "Rascunho aprovado e encaminhado à especificação técnica",
         json!({}),
     )
     .await?;
-    enqueue(&mut tx, id, next_revision, "dev").await?;
+    enqueue(&mut tx, id, next_revision, "spec").await?;
     let task = visible(load_task(&mut tx, id).await?, actor);
     tx.commit().await?;
     Ok(task)
@@ -849,7 +860,8 @@ async fn retry(
     let mut tx = pool.begin().await?;
     let task = load_task(&mut tx, id).await?;
     let current = status(&task);
-    if !matches!(current, "BLOCKED" | "FAILED" | "CHANGES_REQUESTED")
+    if !(matches!(current, "BLOCKED" | "FAILED" | "CHANGES_REQUESTED")
+        || current == "BACKLOG" && task["kind"] == generated::KIND)
         || task["pr_number"].is_number()
         || task["merged_sha"].is_string()
     {
@@ -865,25 +877,226 @@ async fn retry(
     if !approved {
         return Err(CONFLICT);
     }
-    sqlx::query("UPDATE tasks SET review_cycle=0, artifact=NULL, qa_hash=NULL,
+    invalidate_jobs(&mut tx, id).await?;
+    sqlx::query("UPDATE tasks SET artifact=NULL, qa_hash=NULL, dispatch_held=false, dispatch_worker=NULL, dispatch_requested_at=NULL,
         publication_attempt=publication_attempt+CASE WHEN kind='generated_app' AND mode='real' THEN 1 ELSE 0 END WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    let needs_spec = task["kind"] == generated::KIND && task["technical_plan"].is_null();
+    let next = if needs_spec { "SPEC_QUEUED" } else { "READY" };
     transition(
         &mut tx,
         id,
         Some(actor.id),
         current,
-        "READY",
+        next,
         "Reprocessamento autorizado",
         json!({"reason":input.reason}),
     )
     .await?;
-    enqueue(&mut tx, id, rev(&task), "dev").await?;
+    enqueue(
+        &mut tx,
+        id,
+        rev(&task),
+        if needs_spec { "spec" } else { "dev" },
+    )
+    .await?;
     let task = visible(load_task(&mut tx, id).await?, &actor);
     tx.commit().await?;
     Ok(Json(task))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DispatchInput {
+    action: DispatchAction,
+    worker_id: Option<String>,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DispatchAction {
+    Assign,
+    Remove,
+}
+
+async fn dispatch(
+    Extension(pool): Extension<PgPool>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<DispatchInput>,
+) -> Result<Json<Value>, HubError> {
+    if !actor.is_admin {
+        return Err(FORBIDDEN);
+    }
+    if !valid_text(&input.reason, 500) {
+        return Err(INVALID);
+    }
+    let mut tx = pool.begin().await?;
+    let task = load_task(&mut tx, id).await?;
+    let current = status(&task);
+    let assigning = matches!(input.action, DispatchAction::Assign);
+    let publishing = matches!(current, "PR_OPEN" | "CI_RUNNING" | "MERGE_READY");
+    let specifying = matches!(current, "SPEC_QUEUED" | "SPECIFYING")
+        || current == "CHANGES_REQUESTED" && task["technical_plan"].is_null();
+    if !(publishing
+        || specifying
+        || matches!(current, "READY" | "CHANGES_REQUESTED")
+        || !assigning
+            && matches!(
+                current,
+                "PLANNING" | "DEVELOPING" | "QA_QUEUED" | "QA_REVIEW"
+            ))
+        || (!publishing && task["pr_number"].is_number())
+    {
+        return Err(CONFLICT);
+    }
+    if let Some(worker) = &input.worker_id {
+        let online: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM worker_slots WHERE id=$1 AND kind='dev' AND last_seen>now()-interval '1 minute')",
+        ).bind(worker).fetch_one(&mut *tx).await?;
+        if !assigning || publishing || specifying || !online {
+            return Err(INVALID);
+        }
+    }
+    invalidate_jobs(&mut tx, id).await?;
+    if !publishing {
+        sqlx::query("DELETE FROM area_locks WHERE owner_task_id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE tasks SET artifact=NULL,qa_hash=NULL WHERE id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("UPDATE tasks SET dispatch_held=$2,dispatch_worker=$3,dispatch_requested_at=CASE WHEN $2 THEN NULL ELSE now() END WHERE id=$1")
+        .bind(id).bind(!assigning).bind(&input.worker_id).execute(&mut *tx).await?;
+    let next = if specifying && current != "CHANGES_REQUESTED" {
+        "SPEC_QUEUED"
+    } else if publishing || current == "CHANGES_REQUESTED" {
+        current
+    } else {
+        "READY"
+    };
+    let reason = if assigning {
+        "Tarefa atribuída aos bots por TI ou Diretoria"
+    } else {
+        "Tarefa retirada dos bots por TI ou Diretoria"
+    };
+    transition(
+        &mut tx,
+        id,
+        Some(actor.id),
+        current,
+        next,
+        reason,
+        json!({"reason":input.reason.trim(),"worker":input.worker_id}),
+    )
+    .await?;
+    if assigning {
+        let profile = match current {
+            _ if specifying => "spec",
+            "PR_OPEN" | "CI_RUNNING" => "ci",
+            "MERGE_READY" => "merge",
+            _ => "dev",
+        };
+        enqueue(&mut tx, id, rev(&task), profile).await?;
+    }
+    let task = visible(load_task(&mut tx, id).await?, &actor);
+    tx.commit().await?;
+    Ok(Json(task))
+}
+
+async fn to_fix(
+    Extension(pool): Extension<PgPool>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<ReasonInput>,
+) -> Result<Json<Value>, HubError> {
+    Ok(Json(
+        request_fix(&pool, &actor, &id.to_string(), &input.reason).await?,
+    ))
+}
+
+pub async fn request_fix(
+    pool: &PgPool,
+    actor: &Actor,
+    reference: &str,
+    reason: &str,
+) -> Result<Value, HubError> {
+    if !valid_text(reason, 500) {
+        return Err(INVALID);
+    }
+    let mut tx = pool.begin().await?;
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM tasks WHERE code=$1 OR id=$2")
+        .bind(reference.to_ascii_uppercase())
+        .bind(Uuid::parse_str(reference).ok())
+        .fetch_one(&mut *tx)
+        .await?;
+    let task = load_task(&mut tx, id).await?;
+    readable(actor, &task)?;
+    let current = status(&task);
+    if task["kind"] != generated::KIND
+        || !matches!(
+            current,
+            "DONE"
+                | "BLOCKED"
+                | "FAILED"
+                | "READY"
+                | "PLANNING"
+                | "DEVELOPING"
+                | "QA_QUEUED"
+                | "QA_REVIEW"
+                | "CHANGES_REQUESTED"
+        )
+        || (task["pr_number"].is_number() && current != "DONE")
+    {
+        return Err(CONFLICT);
+    }
+    let approved: bool = sqlx::query_scalar(
+        "SELECT approved_at IS NOT NULL FROM task_revisions WHERE task_id=$1 AND revision=$2",
+    )
+    .bind(id)
+    .bind(rev(&task))
+    .fetch_one(&mut *tx)
+    .await?;
+    if !approved {
+        return Err(CONFLICT);
+    }
+    invalidate_jobs(&mut tx, id).await?;
+    sqlx::query("INSERT INTO task_comments(task_id,actor_id,body) VALUES($1,$2,$3)")
+        .bind(id)
+        .bind(actor.id)
+        .bind(reason.trim())
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE tasks SET review_cycle=review_cycle+1,publication_attempt=0,
+        dispatch_worker=NULL,dispatch_requested_at=NULL,artifact=NULL,qa_hash=NULL,base_sha=NULL,head_sha=NULL,
+        pr_number=NULL,pr_url=NULL,merged_sha=NULL WHERE id=$1").bind(id).execute(&mut *tx).await?;
+    transition(
+        &mut tx,
+        id,
+        Some(actor.id),
+        current,
+        "CHANGES_REQUESTED",
+        "Correção solicitada",
+        json!({"comment":reason.trim(),"previous_pr":task["pr_number"]}),
+    )
+    .await?;
+    if task["dispatch_held"] != true {
+        let profile = if task["technical_plan"].is_null() {
+            "spec"
+        } else {
+            "dev"
+        };
+        enqueue(&mut tx, id, rev(&task), profile).await?;
+    }
+    let result = visible(load_task(&mut tx, id).await?, actor);
+    tx.commit().await?;
+    Ok(result)
 }
 
 async fn approve(
@@ -1032,7 +1245,7 @@ async fn agent_logs(
     if filters
         .profile
         .as_deref()
-        .is_some_and(|profile| !["dev", "qa", "ci", "merge"].contains(&profile))
+        .is_some_and(|profile| !["spec", "dev", "qa", "ci", "merge"].contains(&profile))
     {
         return Err(INVALID);
     }
@@ -1145,6 +1358,7 @@ enum Step {
     Rework(&'static str, Value),
     Blocked(&'static str),
     Rejected(&'static str, Value),
+    NeedsPlatform(Value),
     Failed(&'static str),
     GatewayRejected { blocked: bool, result: Value },
     Transient,
@@ -1224,7 +1438,7 @@ async fn claim(pool: &PgPool, profile: &str, worker: &str) -> Result<Option<Clai
     let limit = match profile {
         "dev" => env_limit("DEV_WORKERS", 2, 8),
         "qa" => env_limit("QA_WORKERS", 1, 4),
-        "ci" | "merge" => 1,
+        "spec" | "ci" | "merge" => 1,
         _ => return Ok(None),
     };
     let occupancy: i64 = sqlx::query_scalar(
@@ -1240,9 +1454,13 @@ async fn claim(pool: &PgPool, profile: &str, worker: &str) -> Result<Option<Clai
     let auto_merge = enabled("AUTO_MERGE_LOW_RISK");
     let next = sqlx::query(
         "SELECT j.task_id, j.revision, j.fence, j.attempts FROM jobs j JOIN tasks t ON t.id=j.task_id AND t.revision=j.revision
-         WHERE j.kind=$1 AND ((j.state='queued' AND j.available_at<=now()) OR (j.state='leased' AND j.lease_until<=now()))
+         WHERE j.kind=$1 AND NOT t.dispatch_held
+         AND ($1<>'dev' OR t.dispatch_worker IS NULL OR t.dispatch_worker=$4 OR NOT EXISTS(
+             SELECT 1 FROM worker_slots w WHERE w.id=t.dispatch_worker AND w.last_seen>now()-interval '1 minute'))
+         AND ((j.state='queued' AND j.available_at<=now()) OR (j.state='leased' AND j.lease_until<=now()))
          AND CASE $1
-             WHEN 'dev' THEN t.status IN ('READY','PLANNING','DEVELOPING') AND NOT EXISTS(
+             WHEN 'spec' THEN t.kind='generated_app' AND t.status IN ('SPEC_QUEUED','SPECIFYING','CHANGES_REQUESTED')
+             WHEN 'dev' THEN t.status IN ('READY','CHANGES_REQUESTED','PLANNING','DEVELOPING') AND NOT EXISTS(
                 SELECT 1 FROM area_locks l WHERE l.area=t.area AND l.owner_task_id!=t.id)
              WHEN 'qa' THEN t.status IN ('QA_QUEUED','QA_REVIEW')
              WHEN 'ci' THEN t.status IN ('PR_OPEN','CI_RUNNING')
@@ -1253,11 +1471,12 @@ async fn claim(pool: &PgPool, profile: &str, worker: &str) -> Result<Option<Clai
                 )
              ))
              ELSE false END
-         ORDER BY CASE t.priority WHEN 'high' THEN 20 WHEN 'normal' THEN 10 ELSE 0 END
+         ORDER BY (t.dispatch_requested_at IS NOT NULL) DESC, t.dispatch_requested_at,
+                  CASE t.priority WHEN 'high' THEN 20 WHEN 'normal' THEN 10 ELSE 0 END
                    + EXTRACT(EPOCH FROM (now()-j.available_at))/300 DESC,
                   j.available_at,j.task_id
          FOR UPDATE OF t,j SKIP LOCKED LIMIT 1",
-    ).bind(profile).bind(auto_merge).bind(enabled("AUTO_MERGE_GENERATED_APPS")).fetch_optional(&mut *tx).await?;
+    ).bind(profile).bind(auto_merge).bind(enabled("AUTO_MERGE_GENERATED_APPS")).bind(worker).fetch_optional(&mut *tx).await?;
     let Some(row) = next else {
         return Ok(None);
     };
@@ -1273,7 +1492,7 @@ async fn claim(pool: &PgPool, profile: &str, worker: &str) -> Result<Option<Clai
         Some("A permissão do solicitante ou a aprovação da revisão foi revogada")
     } else if attempts > 4 {
         Some("Tentativas esgotadas após perda de comunicação com o worker")
-    } else if matches!(profile, "dev" | "qa")
+    } else if matches!(profile, "spec" | "dev" | "qa")
         && !(task["kind"] == generated::KIND && profile == "qa")
         && is_real("LLM_MODE")
         && !reserve(&mut tx, id, revision, profile, fence, &task).await?
@@ -1304,9 +1523,23 @@ async fn claim(pool: &PgPool, profile: &str, worker: &str) -> Result<Option<Clai
         .bind(id).bind(revision).bind(profile).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO runs(task_id,revision,kind,fence,worker_id,skill_hash) VALUES($1,$2,$3,$4,$5,$6)")
         .bind(id).bind(revision).bind(profile).bind(fence).bind(worker).bind(digest(SKILL)).execute(&mut *tx).await?;
+    sqlx::query("UPDATE tasks SET dispatch_worker=NULL, dispatch_requested_at=NULL WHERE id=$1 AND dispatch_requested_at IS NOT NULL")
+        .bind(id).execute(&mut *tx).await?;
 
     match (profile, current) {
-        ("dev", "READY") => {
+        ("spec", "SPEC_QUEUED" | "CHANGES_REQUESTED") => {
+            transition(
+                &mut tx,
+                id,
+                None,
+                current,
+                "SPECIFYING",
+                "Agente de especificação assumiu a tarefa",
+                json!({"worker":worker}),
+            )
+            .await?;
+        }
+        ("dev", "READY" | "CHANGES_REQUESTED") => {
             let branch = task_branch(&task).ok_or(INVALID)?;
             sqlx::query("UPDATE tasks SET branch=$2 WHERE id=$1")
                 .bind(id)
@@ -1317,7 +1550,7 @@ async fn claim(pool: &PgPool, profile: &str, worker: &str) -> Result<Option<Clai
                 &mut tx,
                 id,
                 None,
-                "READY",
+                current,
                 "PLANNING",
                 "Worker Dev atribuído",
                 json!({"worker":worker,"skill_hash":digest(SKILL)}),
@@ -1373,9 +1606,9 @@ async fn claim(pool: &PgPool, profile: &str, worker: &str) -> Result<Option<Clai
         _ => {}
     }
     task = load_task(&mut tx, id).await?;
-    if profile == "dev" && task["review_cycle"].as_u64().unwrap_or(0) > 0 {
+    if matches!(profile, "spec" | "dev") && task["review_cycle"].as_u64().unwrap_or(0) > 0 {
         let feedback: Option<Value> = sqlx::query_scalar(
-            "SELECT jsonb_build_object('reason',reason,'details',details) FROM task_events WHERE task_id=$1 AND revision=$2 AND status='CHANGES_REQUESTED' ORDER BY id DESC LIMIT 1",
+            "SELECT jsonb_build_object('reason',reason,'details',details) FROM task_events WHERE task_id=$1 AND revision=$2 AND status='CHANGES_REQUESTED' AND (actor_id IS NULL OR details ? 'comment') ORDER BY id DESC LIMIT 1",
         ).bind(id).bind(revision).fetch_optional(&mut *tx).await?;
         task["feedback"] = feedback.unwrap_or(Value::Null);
     }
@@ -1461,6 +1694,30 @@ pub(crate) fn task_branch(task: &Value) -> Option<String> {
 
 async fn execute(pool: &PgPool, claim: &Claimed) -> Step {
     let kind = claim.task["kind"].as_str().unwrap_or("");
+    if claim.profile == "spec" && kind == generated::KIND {
+        let area = claim.task["area"].as_str().unwrap_or_default();
+        let Ok(mirror) = mirror::pool() else {
+            return Step::Blocked("Configure a conexão de leitura com o espelho");
+        };
+        let Ok(schema) = mirror::schema(&mirror, area).await else {
+            return Step::Transient;
+        };
+        match crate::llm::specify_app(&claim.task, schema).await {
+            Ok(plan) if plan["outcome"] == "ready" => return Step::Complete(plan),
+            Ok(plan) if plan["outcome"] == "needs_platform" => {
+                return Step::NeedsPlatform(
+                    json!({"usage":plan["usage"],"actual_micros":plan["actual_micros"],"review":review_note(&plan)}),
+                );
+            }
+            Ok(plan) => {
+                return Step::Rejected(
+                    "A especificação técnica identificou uma restrição de escopo",
+                    json!({"usage":plan["usage"],"actual_micros":plan["actual_micros"],"review":review_note(&plan)}),
+                );
+            }
+            Err(_) => return Step::Transient,
+        }
+    }
     if kind == generated::KIND && matches!(claim.profile.as_str(), "dev" | "qa") {
         return execute_generated(pool, claim).await;
     }
@@ -1588,13 +1845,22 @@ async fn execute_generated(pool: &PgPool, claim: &Claimed) -> Step {
     let Ok(requester) = uuid(&claim.task, "requester_id") else {
         return Step::Blocked("Solicitante inválido");
     };
-    let Ok(branches) =
-        sqlx::query_scalar::<_, Vec<String>>("SELECT branches FROM users WHERE id=$1 AND active")
-            .bind(requester)
-            .fetch_one(pool)
-            .await
+    let Ok((role, branches)) = sqlx::query_as::<_, (String, Vec<String>)>(
+        "SELECT role,branches FROM users WHERE id=$1 AND active",
+    )
+    .bind(requester)
+    .fetch_one(pool)
+    .await
     else {
         return Step::Blocked("O solicitante está indisponível");
+    };
+    let branches = if role == "keyuser" {
+        match mirror::branches().await {
+            Ok(branches) => branches,
+            Err(_) => return Step::Transient,
+        }
+    } else {
+        branches
     };
     match claim.profile.as_str() {
         "dev" => {
@@ -1617,9 +1883,12 @@ async fn execute_generated(pool: &PgPool, claim: &Claimed) -> Step {
             let mut evidence = json!({"usage":review["usage"],"actual_micros":review["actual_micros"],"review":review_note(&review)});
             if review["outcome"] == "blocked" {
                 return Step::Rejected(
-                    "Os requisitos não cabem nos dados ou componentes autorizados",
+                    "O Dev identificou uma alteração fora do escopo permitido",
                     evidence,
                 );
+            }
+            if review["outcome"] == "needs_platform" {
+                return Step::NeedsPlatform(evidence);
             }
             let artifact = match generated::artifact(&claim.task, review["app"].clone()) {
                 Ok(artifact) => artifact,
@@ -1757,7 +2026,7 @@ async fn consume_usage(
     result: &Value,
 ) -> Result<(), HubError> {
     if !is_real("LLM_MODE")
-        || !matches!(claim.profile.as_str(), "dev" | "qa")
+        || !matches!(claim.profile.as_str(), "spec" | "dev" | "qa")
         || (claim.task["kind"] == generated::KIND && claim.profile == "qa")
     {
         return Ok(());
@@ -1842,6 +2111,26 @@ async fn finish(pool: &PgPool, claim: &Claimed, step: Step) -> Result<(), HubErr
             consume_usage(&mut tx, claim, &result).await?;
             close_job(&mut tx, claim, &result, None, false).await?;
             match claim.profile.as_str() {
+                "spec" => {
+                    let plan = json!({"summary":result["summary"],"implementation":result["implementation"],
+                        "validation":result["validation"],"paths":task["spec"]["allowed_paths"]});
+                    sqlx::query("UPDATE tasks SET technical_plan=$2 WHERE id=$1")
+                        .bind(id)
+                        .bind(&plan)
+                        .execute(&mut *tx)
+                        .await?;
+                    transition(
+                        &mut tx,
+                        id,
+                        None,
+                        current,
+                        "READY",
+                        "Especificação técnica aprovada",
+                        json!({"technical_plan":plan,"usage":result["usage"]}),
+                    )
+                    .await?;
+                    enqueue(&mut tx, id, claim.revision, "dev").await?;
+                }
                 "dev" => {
                     sqlx::query("UPDATE tasks SET artifact=$2, qa_hash=NULL WHERE id=$1")
                         .bind(id)
@@ -1952,23 +2241,20 @@ async fn finish(pool: &PgPool, claim: &Claimed, step: Step) -> Result<(), HubErr
                 details,
             )
             .await?;
-            let rework: i32 = sqlx::query_scalar("UPDATE tasks SET review_cycle=review_cycle+1,qa_hash=NULL WHERE id=$1 RETURNING review_cycle")
-                .bind(id).fetch_one(&mut *tx).await?;
+            sqlx::query("UPDATE tasks SET review_cycle=review_cycle+1,qa_hash=NULL WHERE id=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            let rework: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM task_events WHERE task_id=$1 AND revision=$2 AND status='CHANGES_REQUESTED'
+                 AND actor_id IS NULL AND id>COALESCE((SELECT max(id) FROM task_events WHERE task_id=$1 AND revision=$2
+                    AND actor_id IS NOT NULL AND reason IN ('Correção solicitada','Reprocessamento autorizado')),0)"
+            ).bind(id).bind(claim.revision).fetch_one(&mut *tx).await?;
             if claim.profile == "ci" && task["kind"] == generated::KIND {
-                sqlx::query("UPDATE tasks SET artifact=NULL,base_sha=NULL,head_sha=NULL,pr_number=NULL,pr_url=NULL WHERE id=$1")
+                sqlx::query("UPDATE tasks SET base_sha=NULL,head_sha=NULL,pr_number=NULL,pr_url=NULL WHERE id=$1")
                     .bind(id).execute(&mut *tx).await?;
             }
-            if rework <= env_limit("MAX_REVIEW_CYCLES", 2, 5) {
-                transition(
-                    &mut tx,
-                    id,
-                    None,
-                    "CHANGES_REQUESTED",
-                    "READY",
-                    "Correção recolocada na fila",
-                    json!({"review_cycle":rework}),
-                )
-                .await?;
+            if rework <= i64::from(env_limit("MAX_REVIEW_CYCLES", 2, 5)) {
                 enqueue(&mut tx, id, claim.revision, "dev").await?;
             } else {
                 transition(
@@ -1978,7 +2264,7 @@ async fn finish(pool: &PgPool, claim: &Claimed, step: Step) -> Result<(), HubErr
                     "CHANGES_REQUESTED",
                     "BLOCKED",
                     "Limite de revisões atingido",
-                    json!({"review_cycle":rework}),
+                    json!({"automatic_reworks":rework}),
                 )
                 .await?;
             }
@@ -1995,6 +2281,24 @@ async fn finish(pool: &PgPool, claim: &Claimed, step: Step) -> Result<(), HubErr
             consume_usage(&mut tx, claim, &details).await?;
             close_job(&mut tx, claim, &details, None, false).await?;
             transition(&mut tx, id, None, current, "BLOCKED", reason, details).await?;
+        }
+        Step::NeedsPlatform(details) => {
+            consume_usage(&mut tx, claim, &details).await?;
+            close_job(&mut tx, claim, &details, None, false).await?;
+            sqlx::query("UPDATE tasks SET technical_plan=NULL WHERE id=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            transition(
+                &mut tx,
+                id,
+                None,
+                current,
+                "BACKLOG",
+                "A tarefa precisa de uma capacidade adicional da plataforma",
+                details,
+            )
+            .await?;
         }
         Step::GatewayRejected { blocked, result } => {
             github_metadata(&mut tx, id, &result).await?;
@@ -2204,7 +2508,7 @@ mod tests {
         finish(&pool, &qa_a, invalid).await.unwrap();
         assert_eq!(
             status(&request_task(&pool, &commercial, first).await.unwrap()),
-            "READY"
+            "CHANGES_REQUESTED"
         );
         let qa_b = opened(&pool, "qa", "qa-a", second).await;
         sqlx::query("UPDATE users SET active=false WHERE id=$1")
@@ -2282,7 +2586,31 @@ mod tests {
         let generated_path = generated::artifact_path("comercial", generated_id);
         sqlx::query("UPDATE tasks SET kind='generated_app',mode='real',spec=jsonb_build_object('allowed_paths',$2::jsonb) WHERE id=$1")
             .bind(generated_id).bind(json!([generated_path])).execute(&pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        invalidate_jobs(&mut tx, generated_id).await.unwrap();
+        transition(
+            &mut tx,
+            generated_id,
+            None,
+            "READY",
+            "SPEC_QUEUED",
+            "Aprovado no chat",
+            json!({}),
+        )
+        .await
+        .unwrap();
+        enqueue(&mut tx, generated_id, 1, "spec").await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(claim(&pool, "dev", "dev-a").await.unwrap().is_none());
+        let spec = opened(&pool, "spec", "spec-a", generated_id).await;
+        finish(&pool, &spec, Step::Complete(json!({
+            "summary":"Contar notas","implementation":["Consultar SF2"],"validation":["Conferir contagem"]
+        }))).await.unwrap();
         let dev = opened(&pool, "dev", "dev-a", generated_id).await;
+        assert_eq!(
+            dev.task["technical_plan"]["implementation"][0],
+            "Consultar SF2"
+        );
         let implementation = generated::artifact(&dev.task,json!({
             "title":"Contagem","default_days":30,"refresh_seconds":30,
             "widgets":[{"kind":"metric","title":"Notas","dataset":"notes","category":"","value":"quantity","format":"number"}],
@@ -2345,6 +2673,104 @@ mod tests {
             status(&request_task(&pool, &actor.0, generated_id).await.unwrap()),
             "DONE"
         );
+
+        let admin = Actor {
+            is_admin: true,
+            ..admin
+        };
+        let fixed = request_fix(
+            &pool,
+            &actor.0,
+            &generated_id.to_string(),
+            "Somar só emitidas",
+        )
+        .await
+        .unwrap();
+        assert_eq!(status(&fixed), "CHANGES_REQUESTED");
+        let published: Value =
+            sqlx::query_scalar("SELECT published_artifact FROM tasks WHERE id=$1")
+                .bind(generated_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(published, implementation);
+        assert!(
+            !fixed
+                .as_object()
+                .unwrap()
+                .contains_key("published_artifact")
+        );
+        assert_eq!(
+            request_fix(
+                &pool,
+                &hr,
+                &generated_id.to_string(),
+                "Não pode alterar Comercial"
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let fixing = opened(&pool, "dev", "dev-a", generated_id).await;
+        assert_eq!(
+            fixing.task["feedback"]["details"]["comment"],
+            "Somar só emitidas"
+        );
+        let dispatch_task = |action, worker_id| {
+            dispatch(
+                Extension(pool.clone()),
+                Extension(admin.clone()),
+                Path(generated_id),
+                Json(DispatchInput {
+                    action,
+                    worker_id,
+                    reason: "Ajuste de atribuição".into(),
+                }),
+            )
+        };
+        let held = dispatch_task(DispatchAction::Remove, None).await.unwrap().0;
+        assert_eq!(held["dispatch_held"], true);
+        assert!(!renew(&pool, &fixing).await.unwrap());
+        finish(&pool, &fixing, Step::Blocked("Resultado obsoleto"))
+            .await
+            .unwrap();
+        assert!(claim(&pool, "dev", "dev-other").await.unwrap().is_none());
+        let assignment = dispatch_task(DispatchAction::Assign, Some("dev-a".into()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(assignment["dispatch_worker"], "dev-a");
+        assert!(claim(&pool, "dev", "dev-other").await.unwrap().is_none());
+        let reassigned = opened(&pool, "dev", "dev-a", generated_id).await;
+        assert!(reassigned.fence > fixing.fence);
+        finish(
+            &pool,
+            &reassigned,
+            Step::Complete(json!({"artifact":implementation,"tests":[]})),
+        )
+        .await
+        .unwrap();
+        let qa = opened(&pool, "qa", "qa-a", generated_id).await;
+        finish(
+            &pool,
+            &qa,
+            Step::Complete(json!({"patch_hash":implementation["sha256"]})),
+        )
+        .await
+        .unwrap();
+        let ci = opened(&pool, "ci", "ci-a", generated_id).await;
+        finish(
+            &pool,
+            &ci,
+            Step::Rework("CI falhou", json!({"check":"verify"})),
+        )
+        .await
+        .unwrap();
+        let correction = request_task(&pool, &actor.0, generated_id).await.unwrap();
+        assert_eq!(status(&correction), "CHANGES_REQUESTED");
+        let fixing = opened(&pool, "dev", "dev-a", generated_id).await;
+        assert_eq!(fixing.task["feedback"]["details"]["check"], "verify");
 
         let area_limit_micros = i64::from(env_money("MAX_AREA_DAILY_COST_USD", 300)) * 10_000;
         sqlx::query("INSERT INTO llm_usage(id,profile,area,model,reserved_micros) VALUES($1,'chat','comercial','budget-test',$2)")
