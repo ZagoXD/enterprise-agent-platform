@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "area": "compras",
+  "task_id": "aad3f850-87e9-4dc6-ab1a-d0b6c75b7899",
+  "app": {
+    "title": "Painel de Pedidos por Filial",
+    "default_days": 30,
+    "refresh_seconds": 0,
+    "widgets": [
+      {
+        "kind": "bar",
+        "title": "Itens por filial",
+        "dataset": "itens_por_filial",
+        "category": "filial",
+        "value": "quantidade_itens",
+        "format": "number"
+      },
+      {
+        "kind": "table",
+        "title": "Contagem por filial",
+        "dataset": "itens_por_filial",
+        "category": "filial",
+        "value": "quantidade_itens",
+        "format": "number"
+      }
+    ],
+    "datasets": [
+      {
+        "id": "itens_por_filial",
+        "query": {
+          "table": "purchase_orders",
+          "dimensions": [
+            {
+              "column": "branch_id",
+              "alias": "filial",
+              "grain": "none"
+            }
+          ],
+          "measures": [
+            {
+              "operation": "count",
+              "column": null,
+              "alias": "quantidade_itens"
+            }
+          ],
+          "filters": [],
+          "order_by": [
+            {
+              "alias": "filial",
+              "direction": "asc"
+            }
+          ]
+        }
+      }
+    ],
+    "features": [
+      "xlsx"
+    ]
+  },
+  "sql": [
+    "SELECT to_jsonb(result) FROM (SELECT \"branch_id\" AS \"filial\", count(*) AS \"quantidade_itens\" FROM data_app.\"purchase_orders\" WHERE \"branch_id\" = ANY($1) AND \"ordered_on\" BETWEEN $2 AND $3 GROUP BY 1 ORDER BY \"filial\" ASC LIMIT 500) AS result"
+  ]
+}
