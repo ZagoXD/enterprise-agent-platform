@@ -197,7 +197,12 @@ pub fn output_schema() -> Value {
     object(&[
         (
             "outcome",
-            choices(&["success", "blocked", "needs_platform"]),
+            choices(&[
+                "success",
+                "blocked",
+                "needs_specification",
+                "needs_platform",
+            ]),
         ),
         ("summary", text()),
         ("app", json!({"anyOf":[manifest,{"type":"null"}]})),
