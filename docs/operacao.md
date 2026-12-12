@@ -57,4 +57,6 @@ docker compose exec -T postgres psql -U postgres -d erp_mock_db -c "SELECT fixtu
 
 O Dev gera um manifesto de extensão com datasets, filtros, gráficos e ações suportadas pela interface. O arquivo fica em `portal/extensions/<área>/<id>.json`. Alterações no runtime compartilhado do portal passam pelo fluxo de código da plataforma.
 
+O recurso `invoice_pdf` exibe o botão de download por nota emitida em uma tabela de notas. No sandbox, a rota confere a sessão, a área, a filial e o identificador da nota e entrega um PDF de demonstração gerado do espelho somente leitura. Para uso com clientes, ligue a rota à fonte oficial de DANFE existente na Okubo e mantenha as verificações de identidade e acesso. A aplicação não envia e-mail.
+
 Para aceitar o fluxo em outro ambiente, teste com um keyuser e uma conta de TI. Aprove um rascunho no chat, confirme o plano técnico e o andamento do card, acompanhe o PR até a integração e compare os dados publicados com uma consulta independente no espelho. Teste também a retomada de decisões em outro chat do projeto, a confirmação de memória e o modo temporário.

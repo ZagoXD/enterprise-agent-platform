@@ -250,6 +250,20 @@ pub fn is_branch_dimension(query: &Query, alias: &str) -> bool {
         .any(|dimension| dimension.column == "branch_id" && dimension.alias == alias)
 }
 
+pub fn invoice_document_rows(query: &Query) -> bool {
+    query.table == "invoices"
+        && query.measures.is_empty()
+        && ["branch_id", "document", "series", "issued_on", "status"]
+            .iter()
+            .all(|field| {
+                query.dimensions.iter().any(|column| {
+                    column.column == *field
+                        && column.alias == *field
+                        && matches!(column.grain, Grain::None)
+                })
+            })
+}
+
 pub fn has_date(area: &str, query: &Query) -> Result<bool, MirrorError> {
     Ok(dataset(area, query)?.date_column.is_some())
 }

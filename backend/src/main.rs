@@ -4,6 +4,7 @@ mod files;
 mod generated;
 mod github;
 mod hub;
+mod invoice_pdf;
 mod knowledge;
 mod llm;
 mod memory_context;
