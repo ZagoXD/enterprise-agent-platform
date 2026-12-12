@@ -194,7 +194,7 @@ async fn record(app: &App, session: &Session, id: Uuid) -> ApiResult<(String, St
     Ok((row.get("name"), row.get("mime")))
 }
 
-fn attachment(name: &str, mime: &str, bytes: Vec<u8>) -> Response {
+pub(crate) fn attachment(name: &str, mime: &str, bytes: Vec<u8>) -> Response {
     let safe: String = name
         .chars()
         .map(|c| {

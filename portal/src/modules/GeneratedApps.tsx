@@ -18,6 +18,7 @@ type Widget = {
   value: string
   format: 'number' | 'brl'
   branch_comparison?: boolean
+  invoice_pdf?: boolean
 }
 
 type GeneratedAppDefinition = {
@@ -26,7 +27,7 @@ type GeneratedAppDefinition = {
   default_days: number | null
   refresh_seconds: number
   widgets: Widget[]
-  features: Array<'print_pdf' | 'xlsx' | 'theme'>
+  features: Array<'print_pdf' | 'invoice_pdf' | 'xlsx' | 'theme'>
 }
 
 type Snapshot = { datasets: Record<string, Row[]>; as_of: string }
@@ -66,7 +67,14 @@ function formatCell(value: Cell | undefined, widget: Widget, key: string) {
   return formatCategory(value)
 }
 
-function WidgetView({ widget, rows }: { widget: Widget; rows: Row[] }) {
+const invoiceLabels: Record<string, string> = {
+  branch_id: 'Filial', document: 'Nota', series: 'Série', issued_on: 'Emissão',
+  customer_name: 'Cliente', customer_code: 'Código do cliente', total_cents: 'Valor bruto', status: 'Situação',
+}
+
+function WidgetView({ widget, rows, invoiceAction }: {
+  widget: Widget; rows: Row[]; invoiceAction: (row: Row) => React.ReactNode
+}) {
   if (widget.kind === 'metric') {
     const value = metricValue(rows[0]?.[widget.value])
     return <Stat label={widget.title} value={value === undefined ? '—' : formatValue(value, widget.format)} icon={Hash} />
@@ -86,11 +94,21 @@ function WidgetView({ widget, rows }: { widget: Widget; rows: Row[] }) {
     return colors[index % colors.length] + ` ${start}% ${share}%`
   }).join(', ')
 
-  const columns = widget.kind === 'table' ? [...new Set(rows.flatMap(Object.keys))] : []
+  const keys = widget.kind === 'table' ? [...new Set(rows.flatMap(Object.keys))] : []
+  const columns = widget.invoice_pdf
+    ? [...Object.keys(invoiceLabels).filter((key) => keys.includes(key)), ...keys.filter((key) => !Object.hasOwn(invoiceLabels, key))]
+    : keys
   return <section className="panel content-panel generated-widget">
     <SectionHead title={widget.title} />
     {widget.kind === 'table' && (columns.length > 0
-      ? <DataTable columns={columns} rows={rows.map((row) => columns.map((key) => formatCell(row[key], widget, key)))} caption={widget.title} />
+      ? <DataTable columns={widget.invoice_pdf ? [...columns.map((key) => invoiceLabels[key] ?? key), 'PDF individual'] : columns}
+        rows={rows.map((row) => {
+          const cells: React.ReactNode[] = columns.map((key) => {
+            if (widget.invoice_pdf && key === 'status') return row.status === 'issued' ? 'Emitida' : 'Cancelada'
+            return formatCell(row[key], widget, key)
+          })
+          return widget.invoice_pdf ? [...cells, invoiceAction(row)] : cells
+        })} caption={widget.title} />
       : <Empty title={noData} icon={FolderOpen} />)}
     {widget.kind === 'bar' && (points.length > 0
       ? <ul className="chart generated-bars" aria-label={widget.title}>{points.map(({ label, value }, index) =>
@@ -127,6 +145,7 @@ function AppData({ path, definition }: { path: string; definition: GeneratedAppD
   const [dark, setDark] = useState(false)
   const [exportError, setExportError] = useState<unknown>()
   const [exporting, setExporting] = useState(false)
+  const [downloadingInvoice, setDownloadingInvoice] = useState(false)
   const features = definition.features ?? []
   const selectedCount = payload.branch_ids?.length ?? (payload.branch_id ? 1 : branches.length)
 
@@ -140,6 +159,25 @@ function AppData({ path, definition }: { path: string; definition: GeneratedAppD
     } finally {
       setExporting(false)
     }
+  }
+
+  function invoiceAction({ branch_id, document, series, issued_on, status }: Row) {
+    if (status !== 'issued' || typeof branch_id !== 'string' || typeof document !== 'string' ||
+        typeof series !== 'string' || typeof issued_on !== 'string') return '—'
+    async function exportInvoice() {
+      setDownloadingInvoice(true)
+      setExportError(undefined)
+      try {
+        await download(api, path + '/invoice-pdf', `nota-simulada-${branch_id}-${series}-${document}.pdf`,
+          { branch_id, document, series, issued_on })
+      } catch (error) {
+        setExportError(error)
+      } finally {
+        setDownloadingInvoice(false)
+      }
+    }
+    return <button type="button" className="button compact" aria-label={'Baixar PDF da nota ' + document}
+      disabled={downloadingInvoice} onClick={() => void exportInvoice()}>Baixar PDF</button>
   }
 
   function printPdf() {
@@ -161,10 +199,12 @@ function AppData({ path, definition }: { path: string; definition: GeneratedAppD
     {result.pending && <Loading label="Consultando o espelho de dados…" />}
     {result.error !== undefined && <ErrorBox error={result.error} retry={result.reload} />}
     {snapshot && <>
+      {definition.widgets.some((widget) => widget.invoice_pdf) &&
+        <p className="muted">Os PDFs individuais usam dados de demonstração. Para encaminhar uma nota fiscal ao cliente, use o DANFE oficial.</p>}
       <div className="generated-report">
         <h2 className="generated-print-heading">{definition.title} · {filters.date_from} a {filters.date_to}</h2>
         <div className="generated-widgets">{definition.widgets.map((widget, index) =>
-          (!widget.branch_comparison || selectedCount > 1) && <WidgetView key={index} widget={widget} rows={snapshot.datasets[widget.dataset] ?? []} />)}</div>
+          (!widget.branch_comparison || selectedCount > 1) && <WidgetView key={index} widget={widget} rows={snapshot.datasets[widget.dataset] ?? []} invoiceAction={invoiceAction} />)}</div>
       </div>
       <Freshness source="Espelho Protheus · PostgreSQL" asOf={snapshot.as_of} />
     </>}

@@ -39,6 +39,7 @@ pub struct Application {
 #[serde(rename_all = "snake_case")]
 enum Feature {
     PrintPdf,
+    InvoicePdf,
     Xlsx,
     Theme,
 }
@@ -78,6 +79,8 @@ pub struct BuildChecks {
     refresh_seconds: Option<u32>,
     #[serde(default)]
     branch_comparison: bool,
+    #[serde(default)]
+    individual_invoice_pdf: bool,
 }
 
 impl BuildChecks {
@@ -168,7 +171,10 @@ pub fn output_schema() -> Value {
         ("title", text()),
         ("default_days", json!({"type":["integer","null"]})),
         ("refresh_seconds", json!({"type":"integer"})),
-        ("features", list(choices(&["print_pdf", "xlsx", "theme"]))),
+        (
+            "features",
+            list(choices(&["print_pdf", "invoice_pdf", "xlsx", "theme"])),
+        ),
         ("replaces_tab", json!({"type":["string","null"]})),
         ("widgets", list(widget)),
         (
@@ -223,6 +229,9 @@ impl Application {
         let Some(checks) = checks else {
             return Ok(());
         };
+        if checks.individual_invoice_pdf && !self.features.contains(&Feature::InvoicePdf) {
+            return Err("A proposta exige um PDF individual para as notas emitidas");
+        }
         if checks
             .default_days
             .is_some_and(|days| self.default_days != Some(days))
@@ -311,7 +320,24 @@ impl Application {
                 return Err("O widget referencia colunas inválidas ou sem título");
             }
         }
+        if self.features.contains(&Feature::InvoicePdf)
+            && !self
+                .widgets
+                .iter()
+                .any(|widget| self.invoice_pdf_table(widget))
+        {
+            return Err(
+                "O PDF individual exige uma tabela de notas com filial, documento, série, emissão e status",
+            );
+        }
         Ok(statements)
+    }
+
+    fn invoice_pdf_table(&self, widget: &Widget) -> bool {
+        widget.kind == WidgetKind::Table
+            && self.datasets.iter().any(|dataset| {
+                dataset.id == widget.dataset && mirror::invoice_document_rows(&dataset.query)
+            })
     }
 
     async fn data(
@@ -589,6 +615,10 @@ pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .route("/api/generated-apps", get(list))
         .route("/api/generated-apps/{id}", get(definition).post(data))
         .route("/api/generated-apps/{id}/xlsx", post(export_xlsx))
+        .route(
+            "/api/generated-apps/{id}/invoice-pdf",
+            post(export_invoice_pdf),
+        )
 }
 
 const UNAVAILABLE: ApiError = ApiError(
@@ -659,6 +689,10 @@ async fn definition(
                         &dataset.query,
                         &widget.category
                     ))
+            );
+            view["invoice_pdf"] = json!(
+                source.app.features.contains(&Feature::InvoicePdf)
+                    && source.app.invoice_pdf_table(widget)
             );
             view
         })
@@ -746,6 +780,56 @@ async fn export_xlsx(
             ),
         ],
         bytes,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvoicePdfInput {
+    branch_id: String,
+    document: String,
+    series: String,
+    issued_on: NaiveDate,
+}
+
+async fn export_invoice_pdf(
+    Extension(pool): Extension<PgPool>,
+    Extension(session): Extension<Session>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<InvoicePdfInput>,
+) -> ApiResult<impl IntoResponse> {
+    let source = published(&pool, &session, id).await?;
+    if !source.app.features.contains(&Feature::InvoicePdf) {
+        return Err(missing());
+    }
+    if !session.user.branches.contains(&input.branch_id) {
+        return Err(forbidden());
+    }
+    if !label(&input.document)
+        || input.document.len() > 32
+        || input.series.chars().any(char::is_control)
+        || input.series.len() > 16
+    {
+        return Err(bad("Identificação da nota inválida."));
+    }
+    let invoice = crate::invoice_pdf::find(
+        &mirror::pool().map_err(|_| UNAVAILABLE)?,
+        &input.branch_id,
+        &input.document,
+        &input.series,
+        input.issued_on,
+    )
+    .await
+    .map_err(|_| UNAVAILABLE)?
+    .ok_or_else(missing)?;
+    let name = format!(
+        "nota-simulada-{}-{}-{}.pdf",
+        input.branch_id, input.series, input.document
+    );
+    Ok(crate::files::attachment(
+        &name,
+        "application/pdf",
+        crate::invoice_pdf::render(&invoice),
     ))
 }
 
