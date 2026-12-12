@@ -1,0 +1,223 @@
+{
+  "schema_version": 1,
+  "area": "comercial",
+  "task_id": "764ef2de-8c67-4a7c-a4a3-21a2f477af87",
+  "app": {
+    "title": "NF",
+    "default_days": 30,
+    "refresh_seconds": 300,
+    "widgets": [
+      {
+        "kind": "metric",
+        "title": "Notas válidas",
+        "dataset": "resumo_validas",
+        "category": "",
+        "value": "quantidade",
+        "format": "number"
+      },
+      {
+        "kind": "metric",
+        "title": "Valor bruto das notas válidas",
+        "dataset": "resumo_validas",
+        "category": "",
+        "value": "valor_bruto",
+        "format": "brl"
+      },
+      {
+        "kind": "metric",
+        "title": "Notas canceladas",
+        "dataset": "resumo_canceladas",
+        "category": "",
+        "value": "quantidade",
+        "format": "number"
+      },
+      {
+        "kind": "bar",
+        "title": "Notas válidas por dia",
+        "dataset": "evolucao_diaria",
+        "category": "dia",
+        "value": "quantidade",
+        "format": "number"
+      },
+      {
+        "kind": "bar",
+        "title": "Valor bruto válido por dia",
+        "dataset": "evolucao_diaria",
+        "category": "dia",
+        "value": "valor_bruto",
+        "format": "brl"
+      },
+      {
+        "kind": "bar",
+        "title": "Valor bruto válido por filial",
+        "dataset": "comparacao_filiais",
+        "category": "branch_id",
+        "value": "valor_bruto",
+        "format": "brl"
+      },
+      {
+        "kind": "pie",
+        "title": "Situação das notas (canceladas não compõem o faturamento válido)",
+        "dataset": "situacao_notas",
+        "category": "status",
+        "value": "quantidade",
+        "format": "number"
+      }
+    ],
+    "datasets": [
+      {
+        "id": "resumo_validas",
+        "query": {
+          "table": "invoices",
+          "dimensions": [],
+          "measures": [
+            {
+              "operation": "count",
+              "column": null,
+              "alias": "quantidade"
+            },
+            {
+              "operation": "sum",
+              "column": "total_cents",
+              "alias": "valor_bruto"
+            }
+          ],
+          "filters": [
+            {
+              "column": "status",
+              "operator": "eq",
+              "value": "issued"
+            }
+          ],
+          "order_by": []
+        }
+      },
+      {
+        "id": "resumo_canceladas",
+        "query": {
+          "table": "invoices",
+          "dimensions": [],
+          "measures": [
+            {
+              "operation": "count",
+              "column": null,
+              "alias": "quantidade"
+            }
+          ],
+          "filters": [
+            {
+              "column": "status",
+              "operator": "eq",
+              "value": "cancelled"
+            }
+          ],
+          "order_by": []
+        }
+      },
+      {
+        "id": "evolucao_diaria",
+        "query": {
+          "table": "invoices",
+          "dimensions": [
+            {
+              "column": "issued_on",
+              "alias": "dia",
+              "grain": "day"
+            }
+          ],
+          "measures": [
+            {
+              "operation": "count",
+              "column": null,
+              "alias": "quantidade"
+            },
+            {
+              "operation": "sum",
+              "column": "total_cents",
+              "alias": "valor_bruto"
+            }
+          ],
+          "filters": [
+            {
+              "column": "status",
+              "operator": "eq",
+              "value": "issued"
+            }
+          ],
+          "order_by": [
+            {
+              "alias": "dia",
+              "direction": "asc"
+            }
+          ]
+        }
+      },
+      {
+        "id": "comparacao_filiais",
+        "query": {
+          "table": "invoices",
+          "dimensions": [
+            {
+              "column": "branch_id",
+              "alias": "branch_id",
+              "grain": "none"
+            }
+          ],
+          "measures": [
+            {
+              "operation": "sum",
+              "column": "total_cents",
+              "alias": "valor_bruto"
+            }
+          ],
+          "filters": [
+            {
+              "column": "status",
+              "operator": "eq",
+              "value": "issued"
+            }
+          ],
+          "order_by": [
+            {
+              "alias": "valor_bruto",
+              "direction": "desc"
+            },
+            {
+              "alias": "branch_id",
+              "direction": "asc"
+            }
+          ]
+        }
+      },
+      {
+        "id": "situacao_notas",
+        "query": {
+          "table": "invoices",
+          "dimensions": [
+            {
+              "column": "status",
+              "alias": "status",
+              "grain": "none"
+            }
+          ],
+          "measures": [
+            {
+              "operation": "count",
+              "column": null,
+              "alias": "quantidade"
+            }
+          ],
+          "filters": [],
+          "order_by": []
+        }
+      }
+    ]
+  },
+  "sql": [
+    "SELECT to_jsonb(result) FROM (SELECT count(*) AS \"quantidade\", sum(\"total_cents\") AS \"valor_bruto\" FROM data_app.\"invoices\" WHERE \"branch_id\" = ANY($1) AND \"issued_on\" BETWEEN $2 AND $3 AND \"status\"::text = $4 LIMIT 500) AS result",
+    "SELECT to_jsonb(result) FROM (SELECT count(*) AS \"quantidade\" FROM data_app.\"invoices\" WHERE \"branch_id\" = ANY($1) AND \"issued_on\" BETWEEN $2 AND $3 AND \"status\"::text = $4 LIMIT 500) AS result",
+    "SELECT to_jsonb(result) FROM (SELECT \"issued_on\"::date AS \"dia\", count(*) AS \"quantidade\", sum(\"total_cents\") AS \"valor_bruto\" FROM data_app.\"invoices\" WHERE \"branch_id\" = ANY($1) AND \"issued_on\" BETWEEN $2 AND $3 AND \"status\"::text = $4 GROUP BY 1 ORDER BY \"dia\" ASC LIMIT 500) AS result",
+    "SELECT to_jsonb(result) FROM (SELECT \"branch_id\" AS \"branch_id\", sum(\"total_cents\") AS \"valor_bruto\" FROM data_app.\"invoices\" WHERE \"branch_id\" = ANY($1) AND \"issued_on\" BETWEEN $2 AND $3 AND \"status\"::text = $4 GROUP BY 1 ORDER BY \"valor_bruto\" DESC, \"branch_id\" ASC LIMIT 500) AS result",
+    "SELECT to_jsonb(result) FROM (SELECT \"status\" AS \"status\", count(*) AS \"quantidade\" FROM data_app.\"invoices\" WHERE \"branch_id\" = ANY($1) AND \"issued_on\" BETWEEN $2 AND $3 GROUP BY 1 ORDER BY \"status\" LIMIT 500) AS result"
+  ]
+}
