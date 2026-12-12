@@ -150,7 +150,9 @@ function AppData({ path, definition }: { path: string; definition: GeneratedAppD
   return <div className={'generated-area' + (dark ? ' generated-dark' : '')}>
     <FilterBar initial={filters} branches={branches} apply={apply} compareBranches={allBranches} showDates={definition.default_days !== null}
       actions={<>
-        {definition.refresh_seconds > 0 && <Badge tone="green"><Clock size={14} /> Atualiza a cada {definition.refresh_seconds}s</Badge>}
+        {definition.refresh_seconds > 0
+          ? <Badge tone="green"><Clock size={14} /> Atualiza a cada {definition.refresh_seconds}s</Badge>
+          : <button type="button" className="button" disabled={result.pending} onClick={result.reload}>Atualizar dados</button>}
         {features.includes('theme') && <button type="button" className="button" aria-pressed={dark} onClick={() => setDark(!dark)}>Tema escuro</button>}
         {features.includes('xlsx') && <button type="button" className="button" disabled={exporting || !snapshot} onClick={() => void exportExcel()}>Baixar Excel</button>}
         {features.includes('print_pdf') && <button type="button" className="button" disabled={!snapshot} onClick={printPdf}>Imprimir / salvar PDF</button>}

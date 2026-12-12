@@ -721,8 +721,16 @@ async fn export_xlsx(
     if !source.app.features.contains(&Feature::Xlsx) {
         return Err(missing());
     }
+    let title = source.app.title.clone();
+    let period = source.app.default_days.map(|_| {
+        format!(
+            "Período: {} a {}",
+            filters.date_from.format("%d/%m/%Y"),
+            filters.date_to.format("%d/%m/%Y")
+        )
+    });
     let result = snapshot(&source, &session, filters).await?;
-    let bytes = tokio::task::spawn_blocking(move || workbook(&result))
+    let bytes = tokio::task::spawn_blocking(move || workbook(&result, &title, period.as_deref()))
         .await
         .map_err(|_| UNAVAILABLE)?
         .map_err(|_| UNAVAILABLE)?;
@@ -741,7 +749,11 @@ async fn export_xlsx(
     ))
 }
 
-fn workbook(result: &Value) -> Result<Vec<u8>, rust_xlsxwriter::XlsxError> {
+fn workbook(
+    result: &Value,
+    title: &str,
+    period: Option<&str>,
+) -> Result<Vec<u8>, rust_xlsxwriter::XlsxError> {
     let mut workbook = rust_xlsxwriter::Workbook::new();
     for (index, (dataset, rows)) in result["datasets"]
         .as_object()
@@ -752,7 +764,14 @@ fn workbook(result: &Value) -> Result<Vec<u8>, rust_xlsxwriter::XlsxError> {
         let sheet = workbook
             .add_worksheet()
             .set_name(format!("Dados {}", index + 1))?;
-        sheet.write_string(0, 0, dataset)?;
+        sheet.write_string(0, 0, title)?;
+        let mut row = 1;
+        if let Some(period) = period {
+            sheet.write_string(row, 0, period)?;
+            row += 1;
+        }
+        sheet.write_string(row, 0, dataset)?;
+        let header_row = row + 1;
         let rows = rows.as_array().map_or(&[][..], Vec::as_slice);
         let columns: std::collections::BTreeSet<_> = rows
             .iter()
@@ -760,9 +779,9 @@ fn workbook(result: &Value) -> Result<Vec<u8>, rust_xlsxwriter::XlsxError> {
             .flat_map(|row| row.keys())
             .collect();
         for (column, key) in columns.into_iter().enumerate() {
-            sheet.write_string(1, column as u16, key)?;
+            sheet.write_string(header_row, column as u16, key)?;
             for (index, row) in rows.iter().enumerate() {
-                let (y, x) = (index as u32 + 2, column as u16);
+                let (y, x) = (header_row + index as u32 + 1, column as u16);
                 if let Some(value) = row[key].as_f64() {
                     sheet.write_number(y, x, value)?;
                 } else if let Some(value) = row[key].as_str() {
@@ -813,8 +832,15 @@ mod tests {
             ["01", "03"]
         );
         assert!(rows.iter().all(|row| row["quantity"].as_i64().unwrap() > 0));
-        let xlsx = workbook(&output).unwrap();
-        assert!(zip::ZipArchive::new(std::io::Cursor::new(xlsx)).is_ok());
+        let xlsx = workbook(&output, "NF", Some("Período: 01/12/2026 a 11/12/2026")).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(xlsx)).unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("xl/sharedStrings.xml").unwrap(),
+            &mut text,
+        )
+        .unwrap();
+        assert!(text.contains("Período: 01/12/2026 a 11/12/2026"));
         assert!(
             !sqlx::query_scalar::<_, bool>(
                 "SELECT has_table_privilege(current_user, c.oid, 'INSERT, UPDATE, DELETE') FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='fixture' AND c.relname='sf2'"

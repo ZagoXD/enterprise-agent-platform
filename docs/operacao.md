@@ -43,3 +43,18 @@ docker compose exec -T postgres psql -U postgres -d erp_mock_db -c "SELECT fixtu
 - **Memória entre chats.** Vincule conversas ao mesmo projeto usando o seletor no chat. A busca respeita o usuário e a área. Em **Memória do assistente**, revise, confirme, esqueça ou desligue o uso entre conversas. **Chat temporário** conserva os turnos apenas na sessão da tela e permite consultas autorizadas sem salvar conversas, preferências ou tarefas.
 - **Extensões de dados.** Com `GITHUB_MODE=real`, o gateway abre um PR com a definição e os SELECTs aprovados em `portal/extensions/<área>/<id>.json`. A tarefa acompanha o check `verify` no SHA do PR. Quando o check passa e as regras da main permitem, o gateway faz squash merge e confirma o check e os bytes na main antes de concluir. O portal usa o artefato publicado e novos builds também carregam os arquivos integrados. Com GitHub em modo mock, a publicação da extensão é local.
 - **Aprovação automática de merge.** `AUTO_MERGE_GENERATED_APPS=true` autoriza o gateway a integrar extensões geradas de baixo risco após aprovação no chat, QA e CI. Com `false`, um administrador autoriza a integração do SHA revisado pelo Development Hub. As regras do repositório valem nos dois modos.
+
+## Integração com o portal da Okubo
+
+| Componente | O que transportar |
+| --- | --- |
+| Identidade | Autenticação e permissões corporativas que resolvam usuário, papel, área de origem e filiais. O sandbox usa contas sintéticas. |
+| Persistência | Migrações do portal, incluindo histórico, projetos, preferências, resumos, tarefas, revisões, jobs, leases e uso. Separe este PostgreSQL do acesso ao espelho. |
+| Espelho | Credencial `ERP_DATABASE_URL` com acesso somente leitura às fontes de dados expostas. Mapeie as views de `data_app` e o cadastro de filiais para o esquema real. Preserve os filtros e os limites de consulta no servidor. |
+| Chat e memória | Chave `OPENAI_CHAT_API_KEY`, modelo `OPENAI_CHAT_MODEL` e controles de memória por usuário. O histórico e os resumos ficam no PostgreSQL do portal. |
+| Especificação e Dev | Chave `OPENAI_AGENTS_API_KEY`, modelos `OPENAI_SPEC_MODEL` e `OPENAI_DEV_MODEL`, limites de custo e política de `skills/technical-specification.md`. O Dev recebe o plano e o catálogo do espelho. |
+| QA, CI e merge | Validação do manifesto e dos SELECTs, GitHub App com credenciais no gateway e check obrigatório `verify` nas regras da branch base. O gateway publica o manifesto no caminho autorizado da área e confirma o merge. |
+
+O Dev gera um manifesto de extensão com datasets, filtros, gráficos e ações suportadas pela interface. O arquivo fica em `portal/extensions/<área>/<id>.json`. Alterações no runtime compartilhado do portal passam pelo fluxo de código da plataforma.
+
+Para aceitar o fluxo em outro ambiente, teste com um keyuser e uma conta de TI. Aprove um rascunho no chat, confirme o plano técnico e o andamento do card, acompanhe o PR até a integração e compare os dados publicados com uma consulta independente no espelho. Teste também a retomada de decisões em outro chat do projeto, a confirmação de memória e o modo temporário.

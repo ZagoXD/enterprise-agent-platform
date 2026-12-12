@@ -67,17 +67,21 @@ function GeneratedTaskProgress({ id }: { id: string }) {
   const { api } = useWorkspace()
   const [finished, setFinished] = useState(false)
   const load = useCallback(async () => {
-    const { task } = await api.json<{ task: { status: string; blocked_reason?: string; pr_url?: string } }>('/tasks/' + encodeURIComponent(id))
+    const { task, events } = await api.json<{
+      task: { status: string; blocked_reason?: string; pr_url?: string }
+      events: Array<{ status: string; reason: string; details?: { review?: { summary?: string } } }>
+    }>('/tasks/' + encodeURIComponent(id))
+    const latest = events.findLast((event) => event.status === task.status)
     setFinished(['DONE', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(task.status))
-    return task
+    return { ...task, triageReason: task.status === 'BACKLOG' ? latest?.details?.review?.summary || latest?.reason : undefined }
   }, [api, id])
   const progress = useQuery(load, finished ? 0 : 4_000)
   if (!progress.data) return null
   const { status, blocked_reason } = progress.data
   const prUrl = externalUrl(progress.data.pr_url)
   return <div className="inline-actions">
-    <Badge tone={statusTone(status)}>{statusLabel[status] ?? status}</Badge>
-    {blocked_reason && <span>{blocked_reason}</span>}
+    <Badge tone={statusTone(status)}>{status === 'BACKLOG' ? 'Aguardando triagem da TI' : statusLabel[status] ?? status}</Badge>
+    {(blocked_reason || progress.data.triageReason) && <span>{blocked_reason || progress.data.triageReason}</span>}
     {prUrl && <a className="button compact" href={prUrl} target="_blank" rel="noreferrer">Ver PR no GitHub</a>}
     {status === 'DONE' && <a className="button primary compact" href={'#/app/' + id}>Abrir aplicação publicada</a>}
   </div>
@@ -97,7 +101,7 @@ function Message({ message, action, execute = false, track = false }: { message:
       {message.text && <div className="bubble">{message.text.split(/(\*\*[^*]+\*\*)/g).map((part, index) =>
         part.startsWith('**') && part.endsWith('**') ? <strong key={index}>{part.slice(2, -2)}</strong> : part,
       )}</div>}
-      {message.source && <Badge>{message.source === 'openai' ? 'OpenAI' : 'Catálogo do sandbox'}</Badge>}
+      {message.source && <Badge>{{ openai: 'OpenAI', catalog: 'Catálogo do sandbox', hub: 'Development Hub' }[message.source]}</Badge>}
       {message.tool && <ToolCard tool={message.tool} />}
       {message.context_sources && message.context_sources.length > 0 && <details className="detail-block">
         <summary>Contexto consultado</summary>
