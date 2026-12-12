@@ -6,6 +6,8 @@ O campo `program` contém `files` com nome `.js` e fonte, na ordem de carregamen
 
 Os datasets vêm de consultas somente leitura com filtros aplicados no servidor. Crie toda a lógica de negócio da extensão em JavaScript, como localizar registros, normalizar campos, agrupar, conferir valores e gerar os estados da tela. O código não recebe conexão, credenciais, sistema de arquivos ou rede.
 
+`filters.branch_ids` é um array de strings com as filiais efetivas da consulta. O servidor valida a seleção contra o acesso da sessão e, na opção Todas, preenche o array com todas as filiais autorizadas. Use `filters.branch_ids.includes(filial)` para aplicar a mesma seleção a dados do CSV, inclusive quando uma filial não tem registros no espelho no período. `filters.date_from` e `filters.date_to` são strings ISO `AAAA-MM-DD` com os limites inclusivos do período.
+
 Para upload de CSV, declare `upload_label` e `sample_csv`. O portal usa seu seletor de arquivos compartilhado e disponibiliza o arquivo como `upload`, um array de objetos com cabeçalhos e valores em string. O CSV permanece em memória durante o uso da tela. O código implementa o significado das colunas, os critérios de comparação e as mensagens de resultado. Trate a tela antes do upload e inclua um CSV sintético pequeno que exercite a execução no QA. Sem upload, use null nos dois campos.
 
 Para criar uma ação da área, associe o botão compartilhado à seção com `ui.withButtons(section, ui.button("id", "Rótulo"))`. Mantenha o ID estável, em minúsculas, e único na tela. O portal envia o ID clicado no campo `action`. O código da área decide o comportamento e devolve a nova visualização. Exponha no estado inicial, com a mesma entrada, todas as ações que o usuário puder escolher.
