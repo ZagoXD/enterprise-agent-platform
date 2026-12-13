@@ -16,23 +16,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-pub const AREAS: [(&str, &str); 15] = [
-    ("direcao", "Direção"),
-    ("rh", "Recursos Humanos"),
-    ("ti", "Tecnologia da Informação"),
-    ("comercial", "Comercial"),
-    ("marketing", "Marketing"),
-    ("pricing", "Pricing"),
-    ("faturamento", "Faturamento"),
-    ("financeiro", "Financeiro"),
-    ("fiscal", "Fiscal"),
-    ("contabilidade", "Contabilidade"),
-    ("compras", "Compras"),
-    ("supply", "Supply"),
-    ("comex", "Comex"),
-    ("logistica", "Logística"),
-    ("qualidade", "Qualidade"),
-];
+pub use enterprise_mcp::AREAS;
 
 #[derive(Clone, sqlx::FromRow)]
 pub struct User {

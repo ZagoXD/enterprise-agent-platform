@@ -1,5 +1,7 @@
+mod analytics;
 mod auth;
 mod catalog;
+pub mod mirror;
 mod query;
 
 use std::{sync::Arc, time::Duration};
@@ -19,6 +21,36 @@ use uuid::Uuid;
 
 pub use auth::{Identity, issue_token};
 pub use catalog::catalog;
+
+pub fn catalog_for(area: &str, all_read_tools: bool) -> Vec<Value> {
+    catalog()
+        .into_iter()
+        .filter(|tool| {
+            all_read_tools
+                || tool["name"]
+                    .as_str()
+                    .is_some_and(|name| query::allowed(area, name))
+        })
+        .collect()
+}
+
+pub const AREAS: [(&str, &str); 15] = [
+    ("direcao", "Direção"),
+    ("rh", "Recursos Humanos"),
+    ("ti", "Tecnologia da Informação"),
+    ("comercial", "Comercial"),
+    ("marketing", "Marketing"),
+    ("pricing", "Pricing"),
+    ("faturamento", "Faturamento"),
+    ("financeiro", "Financeiro"),
+    ("fiscal", "Fiscal"),
+    ("contabilidade", "Contabilidade"),
+    ("compras", "Compras"),
+    ("supply", "Supply"),
+    ("comex", "Comex"),
+    ("logistica", "Logística"),
+    ("qualidade", "Qualidade"),
+];
 
 const PROTOCOL: &str = "2025-11-25";
 
@@ -158,9 +190,7 @@ async fn handle_mcp(
             })
         }
         "ping" => empty_object(),
-        "tools/list" => json!({"tools": catalog().into_iter().filter(|tool| {
-            identity.all_read_tools || tool["name"].as_str().is_some_and(|name| query::allowed(&identity.area, name))
-        }).collect::<Vec<_>>()}),
+        "tools/list" => json!({"tools": catalog_for(&identity.area, identity.all_read_tools)}),
         "tools/call" => {
             let Ok(params) = serde_json::from_value::<ToolParams>(params) else {
                 return rpc_error(id, -32602, "Invalid params");

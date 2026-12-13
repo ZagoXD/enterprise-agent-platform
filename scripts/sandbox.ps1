@@ -41,8 +41,20 @@ try {
         }
         up {
             Invoke-Compose up -d --wait --wait-timeout 120 postgres
-            Invoke-Compose exec -T postgres psql -U postgres -d erp_mock_db -v ON_ERROR_STOP=1 -f /docker-entrypoint-initdb.d/04-invoice-cancellations.sql
-            Invoke-Compose exec -T postgres psql -U postgres -d erp_mock_db -v ON_ERROR_STOP=1 -f /docker-entrypoint-initdb.d/05-data-apps.sql
+            $databases = @(Invoke-Compose exec -T postgres psql -U postgres -d postgres -Atq -v ON_ERROR_STOP=1 -c "SELECT datname FROM pg_database WHERE datname IN ('erp_mock_db','espelho_bi')")
+            if ($databases -contains 'erp_mock_db' -and $databases -notcontains 'espelho_bi') {
+                Invoke-Compose stop portal mcp spec dev qa gateway merge
+                Invoke-Compose exec -T postgres psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'ALTER DATABASE erp_mock_db RENAME TO espelho_bi'
+            }
+            $envPath = Join-Path $root '.env'
+            $envText = [IO.File]::ReadAllText($envPath)
+            $updated = [regex]::Replace($envText, '(?m)^(ERP_DATABASE_URL=[^\r\n]*@postgres(?::5432)?/)erp_mock_db(?=[?"''\s]|$)', '${1}espelho_bi')
+            if ($updated -ne $envText) {
+                [IO.File]::WriteAllText($envPath, $updated)
+            }
+            foreach ($sql in '03-seed.sql','04-invoice-cancellations.sql','05-data-apps.sql','06-bi.sql','07-bi-seed.sql') {
+                Invoke-Compose exec -T postgres psql -U postgres -d espelho_bi -v ON_ERROR_STOP=1 -f "/docker-entrypoint-initdb.d/$sql"
+            }
             $imageOptions = @('--build')
             if ($NoBuild) { $imageOptions = @('--no-build', '--pull', 'never') }
             Invoke-Compose up -d @imageOptions --wait --wait-timeout 180
@@ -51,7 +63,7 @@ try {
         down { Invoke-Compose down }
         seed {
             Invoke-Compose exec -T portal enterprise-portal seed
-            Invoke-Compose exec -T postgres psql -U postgres -d erp_mock_db -v ON_ERROR_STOP=1 -c "SELECT fixture.seed_demo((now() AT TIME ZONE 'America/Sao_Paulo')::date);"
+            Invoke-Compose exec -T postgres psql -U postgres -d espelho_bi -v ON_ERROR_STOP=1 -c "SELECT fixture.seed_bi((now() AT TIME ZONE 'America/Sao_Paulo')::date);"
         }
         test {
             $env:SANDBOX_BASE_URL = "http://localhost:$port"

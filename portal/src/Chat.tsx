@@ -102,7 +102,19 @@ function Message({ message, action, execute = false, track = false }: { message:
         part.startsWith('**') && part.endsWith('**') ? <strong key={index}>{part.slice(2, -2)}</strong> : part,
       )}</div>}
       {message.source && <Badge>{{ openai: 'OpenAI', catalog: 'Catálogo do sandbox', hub: 'Development Hub' }[message.source]}</Badge>}
+      {message.model && <Badge>{message.analysis ? 'Análise · ' + message.model : message.model}</Badge>}
       {message.tool && <ToolCard tool={message.tool} />}
+      {message.query_sources && message.query_sources.length > 0 && <details className="detail-block">
+        <summary>Consultas ao espelho ({message.query_sources.length})</summary>
+        <ul>{message.query_sources.map(({ source, filters, as_of, truncated }, index) => {
+          const branches = filters?.branch_ids?.join(', ') ?? filters?.branch_id
+          return <li key={index}>
+            {source ?? 'Espelho BI'}{branches && ' · Filiais ' + branches}
+            {filters?.date_from && filters.date_to && ' · ' + shortDate(filters.date_from) + ' a ' + shortDate(filters.date_to)}
+            {as_of && ' · ' + dateTime(as_of)}{truncated && ' · Resultado parcial'}
+          </li>
+        })}</ul>
+      </details>}
       {message.context_sources && message.context_sources.length > 0 && <details className="detail-block">
         <summary>Contexto consultado</summary>
         <ul>{message.context_sources.map((source) => <li key={source.kind + ':' + source.id}>

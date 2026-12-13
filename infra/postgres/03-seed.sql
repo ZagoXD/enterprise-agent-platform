@@ -1,6 +1,6 @@
-\connect erp_mock_db
+\connect espelho_bi
 
-CREATE FUNCTION fixture.seed_demo(reference_day date) RETURNS void LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION fixture.seed_demo(reference_day date) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO fixture.branches VALUES ('01', 'Filial Norte'), ('02', 'Filial Centro'), ('03', 'Filial Sul')
     ON CONFLICT DO NOTHING;
@@ -29,7 +29,8 @@ BEGIN
     ON CONFLICT DO NOTHING;
 
     INSERT INTO fixture.sd2 (d2_filial, d2_doc, d2_serie, d2_cliente, d2_loja, d2_item, d2_cod, d2_quant, d2_total, d_e_l_e_t_)
-    SELECT f2_filial, f2_doc, f2_serie, f2_cliente, f2_loja, n, 'P' || lpad((n + 10)::text, 4, '0'),
+    SELECT f2_filial, f2_doc, f2_serie, f2_cliente, f2_loja, n,
+           'P' || lpad((1 + (extract(doy FROM f2_emissao)::integer + right(f2_cliente, 4)::integer + n * 17) % 120)::text, 4, '0'),
            n, CASE WHEN n = 1 THEN trunc(f2_valbrut / 2, 2) ELSE f2_valbrut - trunc(f2_valbrut / 2, 2) END,
            d_e_l_e_t_
     FROM fixture.sf2 CROSS JOIN generate_series(1, 2) AS n
@@ -68,7 +69,7 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION fixture.add_demo_invoice(branch text, reference_day date, invoice_ref text, amount_cents bigint)
+CREATE OR REPLACE FUNCTION fixture.add_demo_invoice(branch text, reference_day date, invoice_ref text, amount_cents bigint)
 RETURNS text LANGUAGE plpgsql AS $$
 DECLARE
     doc text := 'DEMO-' || invoice_ref;

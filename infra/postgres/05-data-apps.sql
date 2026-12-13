@@ -1,4 +1,4 @@
-\connect erp_mock_db
+\connect espelho_bi
 
 BEGIN;
 CREATE SCHEMA IF NOT EXISTS data_app;

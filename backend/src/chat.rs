@@ -437,6 +437,11 @@ async fn reply(
         }
         metadata["source"] = json!("openai");
         metadata["context_sources"] = data["context_sources"].clone();
+        for field in ["model", "analysis", "query_sources"] {
+            if let Some(value) = data.get(field) {
+                metadata[field] = value.clone();
+            }
+        }
         answer = if review_spec.is_some() {
             if user.role == "employee" {
                 "Preparei a proposta para revisão. Um keyuser da área pode registrá-la no Development Hub.".into()
@@ -545,7 +550,7 @@ fn stored_metadata(metadata: &Value) -> Value {
         data.retain(|key, _| {
             matches!(
                 key.as_str(),
-                "source" | "as_of" | "filters" | "count" | "total_cents"
+                "source" | "as_of" | "filters" | "count" | "total_cents" | "truncated"
             )
         });
     }

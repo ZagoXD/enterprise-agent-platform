@@ -1,6 +1,6 @@
 # Enterprise Agent Platform — Sandbox
 
-Portal de demonstração com áreas setoriais, chatbot com memória, MCP de consulta e Development Hub. O fluxo com OpenAI e GitHub reais cria código de extensão da área, valida a mudança e integra o PR. O portal e o espelho Protheus simulado usam PostgreSQL local com dados sintéticos.
+Portal de demonstração com áreas setoriais, chatbot com memória, MCP de consulta e Development Hub. O fluxo com OpenAI e GitHub reais cria código de extensão da área, valida a mudança e integra o PR. O PostgreSQL local separa `portal_db`, que guarda o estado do portal, de `espelho_bi`, o espelho Protheus sintético de leitura.
 
 Para transportar o fluxo ao projeto corporativo, consulte a [arquitetura proposta para a Okubo](docs/migracao.md) e o [prompt copiável para o ChatGPT do trabalho](docs/prompt-migracao-okubo.md).
 
@@ -29,6 +29,14 @@ Abra [localhost:8080](http://localhost:8080). Senha comum, exclusiva da demonstr
 As 15 áreas incluem uma conta `<area>.employee` e uma conta `<area>.keyuser`. O comando `down` preserva PostgreSQL e uploads. [Operação local e diagnóstico](docs/operacao.md).
 
 Com OpenAI em modo real, discuta os requisitos no chat da área e peça “Pode gerar o rascunho da tarefa para eu analisar?”. Revise o escopo, ajuste o que precisar e clique em **Aprovar e executar**. Pergunte pelo andamento no mesmo chat ou use o código da tarefa. Para triagem humana, use **Publicar para TI** no Hub.
+
+### Consultas e análise no chatbot
+
+Entre como `financeiro.keyuser` para consultar o espelho no chat. Comece com “Quantas notas fiscais válidas foram emitidas hoje na filial 01?”. Em seguida, pergunte “Como faturamento, contas a receber e entradas de caixa se relacionam nessa filial? Compare os últimos 30 dias e explique a diferença entre emissão, vencimento e baixa”. O chat indica o modelo e as fontes das consultas.
+
+O roteamento é por mensagem. Uma consulta direta usa `OPENAI_CHAT_MODEL` (Luna). Perguntas com sinais de investigação, cruzamento ou explicação de relações, inclusive “E por quê?”, usam `OPENAI_CHAT_ANALYSIS_MODEL` (Sol). Os dois recebem o histórico e a memória já recuperados. Sol pode consultar várias fontes no mesmo turno, com limites de tempo, chamadas e volume. Os comandos do Development Hub continuam passando pelo fluxo próprio de tarefas.
+
+`explore_erp_schema` consulta o catálogo autorizado, com descrições e colunas por dataset. `query_erp_mirror` envia uma consulta tipada ao executor do espelho, com agregações, filtros e filiais validados pelo servidor. As ferramentas básicas do MCP continuam disponíveis conforme o papel. [Tabelas, relacionamentos e roteiro de testes](docs/espelho-bi.md)
 
 ## Como o sandbox foi implementado
 
@@ -122,6 +130,8 @@ LLM_MODE=real
 OPENAI_CHAT_API_KEY=
 OPENAI_AGENTS_API_KEY=
 OPENAI_CHAT_MODEL=gpt-6-luna
+OPENAI_CHAT_ANALYSIS_MODEL=gpt-6.2-sol
+CHAT_ANALYSIS_REASONING_EFFORT=medium
 CHAT_COMPACTION_LLM=true
 OPENAI_SPEC_MODEL=
 SPEC_REASONING_EFFORT=medium
@@ -131,7 +141,7 @@ OPENAI_QA_MODEL=gpt-6.2-sol
 QA_REASONING_EFFORT=high
 ```
 
-Desses parâmetros, o chat usa `gpt-6-luna` com esforço `none` na conversa normal e na configuração de compactação por LLM. A especificação herda `gpt-6.2-sol` do Dev quando `OPENAI_SPEC_MODEL` está vazio, com esforço `medium`. O Dev usa `gpt-6.2-sol` com esforço `high`. Em extensões geradas, o QA é determinístico e dispensa chamadas ao LLM. `OPENAI_QA_MODEL` e o esforço `high` ficam disponíveis no caminho legado de revisão do catálogo. Após editar o arquivo, rode `up` e `preflight`. O preflight valida o acesso aos modelos configurados sem gerar respostas.
+Desses parâmetros, o chat usa `gpt-6-luna` com esforço `none` na conversa normal e na configuração de compactação por LLM. Análises conversacionais usam `gpt-6.2-sol` com esforço `medium` e a mesma chave do chat. Defina `OPENAI_CHAT_ANALYSIS_MODEL=` explicitamente para manter um único modelo no chat. A especificação herda `gpt-6.2-sol` do Dev quando `OPENAI_SPEC_MODEL` está vazio, com esforço `medium`. O Dev usa `gpt-6.2-sol` com esforço `high`. Em extensões geradas, o QA é determinístico e dispensa chamadas ao LLM. `OPENAI_QA_MODEL` e o esforço `high` ficam disponíveis no caminho legado de revisão do catálogo. Após editar o arquivo, rode `up` e `preflight`. O preflight valida o acesso aos modelos configurados sem gerar respostas.
 
 | Configuração | LLM_MODE | GITHUB_MODE |
 | --- | --- | --- |

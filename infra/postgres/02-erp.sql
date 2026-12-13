@@ -1,4 +1,4 @@
-\connect erp_mock_db
+\connect espelho_bi
 
 CREATE SCHEMA fixture;
 CREATE SCHEMA api;

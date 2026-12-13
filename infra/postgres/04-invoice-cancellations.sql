@@ -1,4 +1,4 @@
-\connect erp_mock_db
+\connect espelho_bi
 
 BEGIN;
 CREATE OR REPLACE VIEW api.invoice_cancellations AS

@@ -1,5 +1,19 @@
 # Relatório de validação
 
+## Espelho BI e análise conversacional em 13/12/2026
+
+| Verificação | Evidência |
+| --- | --- |
+| Instalação e migração | Inicialização limpa do PostgreSQL e atualização do sandbox existente. O identificador interno do espelho permaneceu o mesmo ao mudar o nome para `espelho_bi`. Os 25 cards e as 31 conversas anteriores permaneceram no `portal_db` antes dos testes de navegador. O espelho local ficou em cerca de 56 MB, com 28 tabelas sintéticas e 18 views analíticas. |
+| Privilégios e filtros | Papéis separados, sem permissão de conexão cruzada. Confirmados SELECT no espelho, ausência de privilégios de escrita e resposta HTTP 403 para uma filial fora do escopo pela API do portal. |
+| Contagem pelo Luna | Como keyuser do Financeiro, o chat consultou a SF2 e informou 15 notas fiscais válidas do dia na filial 01, quantidade confirmada por consulta independente. |
+| Relação entre faturamento e caixa pelo Sol | Na mesma conversa, para a filial 02 de 13/11 a 12/12/2026, o chatbot retornou R$ 125.345,25 de faturamento, R$ 112.334,10 de entradas de caixa e 27 títulos pagos em atraso com vencimento no recorte. Os três valores bateram com SELECTs independentes. O chat explicou as competências diferentes de emissão, vencimento e baixa. |
+| Seguimento no mesmo chat | O Sol conservou a filial e o período e apurou R$ 291,87 de devoluções registradas no recorte. A resposta distinguiu ajuste de faturamento de efeito observado sobre o caixa. |
+| Segundo domínio | Como keyuser de Compras, o Sol cruzou recebimentos com pedidos e identificou F005 com o maior prazo médio de 9 dias sobre 30 itens da filial 02, confirmado no espelho. |
+| Regressões | Formatação Rust, Clippy, testes do workspace, lint, testes do portal, build e validação das quatro extensões publicadas. O CI também inclui o contrato MCP sobre PostgreSQL, com leitura analítica, autorização e limite de linhas. |
+
+As quatro perguntas em Playwright consumiram **US$ 0,074707** na estimativa de tarifas registrada em `llm_usage`, em 19 chamadas ao provedor, incluindo o uso de ferramentas. O teste foi executado com teto interno diário de US$ 5 e as chaves já configuradas.
+
 ## Fluxo com provedores reais em 12/12/2026
 
 | Verificação | Evidência |
