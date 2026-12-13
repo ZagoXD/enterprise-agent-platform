@@ -20,6 +20,12 @@ impl Model {
     fn configured(profile: &str) -> Result<Self, String> {
         let (id, key, effort, limit) = match profile {
             "chat" => ("OPENAI_CHAT_MODEL", "OPENAI_CHAT_API_KEY", "none", 750),
+            "analysis" => (
+                "OPENAI_CHAT_ANALYSIS_MODEL",
+                "OPENAI_CHAT_API_KEY",
+                "CHAT_ANALYSIS_REASONING_EFFORT",
+                2200,
+            ),
             "spec" => (
                 "OPENAI_SPEC_MODEL",
                 "OPENAI_AGENTS_API_KEY",
@@ -52,12 +58,12 @@ impl Model {
                 effort,
                 match profile {
                     "chat" => "none",
-                    "spec" => "medium",
+                    "spec" | "analysis" => "medium",
                     _ => "high",
                 },
             ),
             limit,
-            chat_profile: profile == "chat",
+            chat_profile: matches!(profile, "chat" | "analysis"),
         };
         if model.id.is_empty()
             || model.key.is_empty()
@@ -288,6 +294,8 @@ pub async fn preflight(http: &reqwest::Client) -> Result<(), String> {
     let role = config("PREFLIGHT_ROLE", "chat");
     let profiles = if role == "agents" {
         vec!["spec", "dev", "qa"]
+    } else if analysis_enabled() {
+        vec!["chat", "analysis"]
     } else {
         vec!["chat"]
     };
@@ -311,6 +319,40 @@ pub async fn preflight(http: &reqwest::Client) -> Result<(), String> {
 }
 
 const DRAFT_TOOL: &str = "prepare_development_draft";
+
+fn analysis_enabled() -> bool {
+    !config("OPENAI_CHAT_ANALYSIS_MODEL", "").is_empty()
+}
+
+fn analysis_requested(text: &str) -> bool {
+    let normalized = text.to_lowercase();
+    [
+        "modo análise",
+        "modo analise",
+        "se relacion",
+        "relação entre",
+        "relacao entre",
+        "correla",
+        "cruze",
+        "cruzamento",
+        "investigu",
+        "investigação",
+        "por quê",
+        "por que ",
+        "o que explica",
+        "o que caus",
+        "quais fatores",
+        "principais fatores",
+        "contribuíram",
+        "contribuiram",
+        "como impact",
+        "qual o impacto",
+        "como afeta",
+        "decomponha",
+    ]
+    .iter()
+    .any(|signal| normalized.contains(signal))
+}
 
 fn development_draft_tool() -> Value {
     let item_list = json!({"type":"array","items":{"type":"string"}});
@@ -367,7 +409,9 @@ pub async fn chat(
     };
     let temporary = matches!(turn_context, TurnContext::Temporary(_));
     let drafting = !temporary && chat::requests_draft(text);
-    let mut model = Model::configured("chat").map_err(|_| unavailable())?;
+    let analysis = !drafting && analysis_enabled() && analysis_requested(text);
+    let mut model =
+        Model::configured(if analysis { "analysis" } else { "chat" }).map_err(|_| unavailable())?;
     if drafting {
         model.limit = 1600;
     }
@@ -392,14 +436,15 @@ pub async fn chat(
             .map(|doc| json!({"kind":"playbook","id":doc["id"],"title":doc["title"],"area":area})),
     );
     context.push(json!({"role":"user","content":text}));
-    let mut tools: Vec<_> = enterprise_mcp::catalog()
-        .into_iter()
-        .filter(|tool| !temporary || tool["annotations"]["readOnlyHint"] == true)
-        .map(|tool| {
-            json!({"type":"function","name":tool["name"],
+    let mut tools: Vec<_> =
+        enterprise_mcp::catalog_for(area, user.role == "keyuser" || user.admin())
+            .into_iter()
+            .filter(|tool| !temporary || tool["annotations"]["readOnlyHint"] == true)
+            .map(|tool| {
+                json!({"type":"function","name":tool["name"],
         "description":tool["description"],"parameters":tool["inputSchema"],"strict":false})
-        })
-        .collect();
+            })
+            .collect();
     if drafting {
         tools.push(development_draft_tool());
     }
@@ -408,6 +453,7 @@ pub async fn chat(
         .date_naive();
     let system = format!(
         "Responda em português. Hoje em America/Sao_Paulo: {today}. Escopo: {area}. Para consultas de dados, pergunte por filial e período se ambíguos, use catálogo e cite fonte, filtros e horário.\n\
+        Para explicar como indicadores se relacionam, dê uma explicação direta e use os dados do espelho quando a pergunta for sobre a empresa ou pedir um exemplo com números. Explore o catálogo somente para os datasets relevantes. Use query_erp_mirror com agregações pequenas; alinhe filial, granularidade e período antes de comparar. Faturamento, títulos a vencer e fluxo de caixa realizado usam datas diferentes. Para perguntas de causa, valide números e descreva contribuição, associação e lacunas de evidência. Trate resultado limitado como amostra. Nunca atribua resultado de uma consulta que não ocorreu.\n\
         Em discussões de desenvolvimento, preserve as visualizações e requisitos da conversa. Trate uma nova ideia como continuação do planejamento, sem salvar rascunho. Separe decisões do usuário, sugestões ainda abertas e itens condicionais. Exemplo: propor 5 minutos deixa a atualização em aberto até o usuário confirmar. Use no máximo uma pergunta de seguimento quando ajudar a decidir.\n\
         Valide o pedido de desenvolvimento antes de gerar proposta. Se ele exigir escrita no espelho ou no Protheus, ou mudanças em outra área ou no portal compartilhado, explique a restrição e peça um ajuste de escopo. Consultar dados de outra área e de todas as filiais é permitido. A aprovação envia a proposta para especificação técnica antes do Dev.\n\
         No desenvolvimento, keyusers podem consultar todos os dados disponíveis no espelho PostgreSQL de todas as filiais. As novas telas e alterações são publicadas somente na própria área e o espelho é somente leitura. O executor pode criar e reutilizar componentes e escrever código JavaScript da área para fluxos novos, incluindo ler um CSV enviado pelo usuário e compará-lo aos dados do espelho. Ele cria e atualiza telas, com indicadores, barras, pizza, tabelas, exportação Excel, impressão PDF, PDF individual de demonstração de uma nota emitida e opção de tema da própria tela usando a paleta do portal. SF2 tem filial, data, status e valor. Excluídas ficam de fora. A comparação por filial funciona com uma seleção conjunta de filiais. Quando pedirem PDF de nota, confirme se o PDF de demonstração basta para o teste. Explique que DANFE oficial depende de uma fonte fiscal autorizada; o espelho simulado só tem metadados da nota. O MCP atende consultas conversacionais.\n\
@@ -418,11 +464,20 @@ pub async fn chat(
         json!(retrieved.context)
     );
     let mut evidence = None;
-    for attempt in 0..=3 {
+    let mut sources = Vec::new();
+    let rounds = if analysis { 6 } else { 3 };
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(if analysis { 110 } else { 65 });
+    for attempt in 0..=rounds {
         let usage_id = reserve(&app.db, area, &model).await?;
-        let raw=model.request(&app.http,json!({"instructions":system,"input":context,"tools":tools,"parallel_tool_calls":false,
-            "tool_choice":if attempt==3 {"none"} else {"auto"},"include":["reasoning.encrypted_content"]}),deltas).await.map_err(|reason|{
-                tracing::warn!(%reason,"falha da resposta OpenAI");unavailable()
+        let request = model.request(&app.http,json!({"instructions":system,"input":context,"tools":tools,"parallel_tool_calls":false,
+            "tool_choice":if attempt==rounds {"none"} else {"auto"},"include":["reasoning.encrypted_content"]}),deltas);
+        let raw = tokio::time::timeout_at(deadline, request)
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|reason| {
+                tracing::warn!(%reason,"falha da resposta OpenAI");
+                unavailable()
             })?;
         finish_usage(&app.db, usage_id, &model, &raw["usage"], "response").await?;
         let output = raw["output"].as_array().ok_or_else(unavailable)?;
@@ -435,12 +490,12 @@ pub async fn chat(
             if text.is_empty() {
                 return Err(unavailable());
             }
-            return Ok(match evidence {
-                Some(tool) => json!({"text":text,"tool":tool,"context_sources":retrieved.evidence}),
-                None => json!({"text":text,"context_sources":retrieved.evidence}),
-            });
+            return Ok(
+                json!({"text":text,"tool":evidence,"context_sources":retrieved.evidence,
+                "model":model.id,"analysis":analysis,"query_sources":sources}),
+            );
         }
-        if attempt == 3 || calls.len() != 1 {
+        if attempt == rounds || calls.len() != 1 {
             return Err(unavailable());
         }
         let call = calls[0];
@@ -473,8 +528,24 @@ pub async fn chat(
             return Ok(json!({"review_spec":spec,"context_sources":retrieved.evidence}));
         }
         let args = serde_json::from_str(arguments).map_err(|_| unavailable())?;
-        let result = chat::tool_call(app, user, area, name, args).await?;
-        evidence = Some(json!({"name":name,"data":result}));
+        let call_result =
+            tokio::time::timeout_at(deadline, chat::tool_call(app, user, area, name, args))
+                .await
+                .map_err(|_| unavailable())?;
+        let result = match call_result {
+            Ok(data) => {
+                if name != "explore_erp_schema" {
+                    sources.push(json!({"source":data["source"],"filters":data["filters"],
+                        "as_of":data["as_of"],"count":data["count"],"truncated":data["truncated"]}));
+                    evidence = Some(json!({"name":name,"data":data}));
+                }
+                data
+            }
+            Err(error) if analysis && error.0 == StatusCode::BAD_REQUEST => {
+                json!({"error":"Consulta rejeitada. Confira os campos, datas e argumentos pelo catálogo antes de corrigir."})
+            }
+            Err(error) => return Err(error),
+        };
         context.extend(output.clone());
         let output = result.to_string();
         let output = if output.len() > 8 * 1024 {
@@ -645,6 +716,24 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn routes_relationships_and_followups_to_analysis() {
+        for question in [
+            "Pode me explicar como faturamento, contas a receber e caixa se relacionam?",
+            "E por quê?",
+            "Cruze estoque e vendas para entender a mudança no mix.",
+        ] {
+            assert!(analysis_requested(question), "{question}");
+        }
+        for question in [
+            "Quantas notas foram emitidas hoje na filial 01?",
+            "Qual o saldo em estoque do produto P0020?",
+            "Compare o total de ontem com o de hoje.",
+        ] {
+            assert!(!analysis_requested(question), "{question}");
+        }
+    }
 
     #[tokio::test]
     async fn retries_rate_limit_and_server_error_then_streams_response() {

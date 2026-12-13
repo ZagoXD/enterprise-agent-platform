@@ -239,6 +239,9 @@ async fn execute(
             search(pool, identity, tool, args(arguments)?).await
         }
         "get_inventory_summary" => inventory(pool, identity, args(arguments)?).await,
+        crate::analytics::CATALOG | crate::analytics::REPORT => {
+            crate::analytics::call(pool, identity, tool, arguments).await
+        }
         _ => Err(INVALID),
     }
 }

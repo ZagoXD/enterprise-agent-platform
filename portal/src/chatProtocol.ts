@@ -21,6 +21,13 @@ export type Draft = {
   }
 }
 export type ToolResult = { name: string; data: Record<string, unknown> }
+export type QuerySource = {
+  source?: string | null
+  as_of?: string | null
+  filters?: { branch_id?: string; branch_ids?: string[]; date_from?: string | null; date_to?: string | null } | null
+  count?: number | null
+  truncated?: boolean | null
+}
 export type ContextSource = { kind: 'chat' | 'project_chat' | 'memory' | 'playbook'; id: string; title: string; area: string }
 export type ChatResult = {
   text: string
@@ -30,6 +37,9 @@ export type ChatResult = {
   source?: 'openai' | 'catalog' | 'hub'
   task?: { id: string; code?: string; title?: string; status?: string; kind?: string } | null
   tool?: ToolResult | null
+  model?: string
+  analysis?: boolean
+  query_sources?: QuerySource[]
   context_sources?: ContextSource[] | null
   memory_candidate?: { id: string; body: string; status: string } | null
 }

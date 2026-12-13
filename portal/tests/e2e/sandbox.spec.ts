@@ -258,7 +258,7 @@ test('renders the dashboard and exports Excel after rebuilding with both approve
   if (process.env.E2E_MUTATE_FIXTURE === '1') {
     const id = 'PORTAL-E2E-' + Date.now()
     const fixture = (sql: string) => execFileSync('docker', [
-      'compose', 'exec', '-T', 'postgres', 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', 'erp_mock_db', '-tA', '-c', sql,
+      'compose', 'exec', '-T', 'postgres', 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', 'espelho_bi', '-tA', '-c', sql,
     ], { cwd: fileURLToPath(new URL('../../../', import.meta.url)), timeout: 15_000, encoding: 'utf8' })
     fixture("SELECT fixture.add_demo_invoice('01',(now() AT TIME ZONE 'America/Sao_Paulo')::date,'" + id + "',12345)")
     try {

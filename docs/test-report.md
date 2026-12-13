@@ -1,6 +1,34 @@
 # Relatório de validação
 
-Data da execução local: 11/12/2026, America/Sao_Paulo. Rust 1.99.1, Node 24, Docker Desktop 4.70.0, Compose 5.1.2, PostgreSQL 16.16 e Redis 7.
+## Espelho BI e análise conversacional em 13/12/2026
+
+| Verificação | Evidência |
+| --- | --- |
+| Instalação e migração | Inicialização limpa do PostgreSQL e atualização do sandbox existente. O identificador interno do espelho permaneceu o mesmo ao mudar o nome para `espelho_bi`. Os 25 cards e as 31 conversas anteriores permaneceram no `portal_db` antes dos testes de navegador. O espelho local ficou em cerca de 56 MB, com 28 tabelas sintéticas e 18 views analíticas. |
+| Privilégios e filtros | Papéis separados, sem permissão de conexão cruzada. Confirmados SELECT no espelho, ausência de privilégios de escrita e resposta HTTP 403 para uma filial fora do escopo pela API do portal. |
+| Contagem pelo Luna | Como keyuser do Financeiro, o chat consultou a SF2 e informou 15 notas fiscais válidas do dia na filial 01, quantidade confirmada por consulta independente. |
+| Relação entre faturamento e caixa pelo Sol | Na mesma conversa, para a filial 02 de 13/11 a 12/12/2026, o chatbot retornou R$ 125.345,25 de faturamento, R$ 112.334,10 de entradas de caixa e 27 títulos pagos em atraso com vencimento no recorte. Os três valores bateram com SELECTs independentes. O chat explicou as competências diferentes de emissão, vencimento e baixa. |
+| Seguimento no mesmo chat | O Sol conservou a filial e o período e apurou R$ 291,87 de devoluções registradas no recorte. A resposta distinguiu ajuste de faturamento de efeito observado sobre o caixa. |
+| Segundo domínio | Como keyuser de Compras, o Sol cruzou recebimentos com pedidos e identificou F005 com o maior prazo médio de 9 dias sobre 30 itens da filial 02, confirmado no espelho. |
+| Regressões | Formatação Rust, Clippy, testes do workspace, lint, testes do portal, build e validação das quatro extensões publicadas. O CI também inclui o contrato MCP sobre PostgreSQL, com leitura analítica, autorização e limite de linhas. |
+
+As quatro perguntas em Playwright consumiram **US$ 0,074707** na estimativa de tarifas registrada em `llm_usage`, em 19 chamadas ao provedor, incluindo o uso de ferramentas. O teste foi executado com teto interno diário de US$ 5 e as chaves já configuradas.
+
+## Fluxo com provedores reais em 12/12/2026
+
+| Verificação | Evidência |
+| --- | --- |
+| Chat, Especificação e Dev | Playwright usou `financeiro.keyuser` para criar e aprovar o rascunho da REV-27 e consultar o andamento. A especificação e o Dev usaram OpenAI no modo real. Na primeira tentativa o Dev solicitou esclarecimento sobre as filiais. Após atualização do contrato, o card foi reenfileirado pela interface de TI. |
+| Implementação inédita | O Dev escreveu `conferencia.js` no manifesto do Financeiro, cruzando chave composta e centavos com SELECT no espelho. A conferência do SHA-256 confirmou os mesmos bytes no artefato aprovado pelo QA e no commit integrado. |
+| GitHub App e Actions | A App abriu e integrou o [PR da REV-27](https://github.com/ZagoXD/enterprise-agent-platform/pull/11) depois do [CI do PR](https://github.com/ZagoXD/enterprise-agent-platform/actions/runs/49012878624). O Hub marcou Done após o [CI do push na main](https://github.com/ZagoXD/enterprise-agent-platform/actions/runs/49013884612). O chat informou a conclusão e mostrou o link publicado. |
+| Navegador no portal local | Playwright confirmou os três estados com notas sintéticas, incluindo divergência de R$ 1,23, filtro e restauração de linhas, validação de CSV, recorte de filiais, aviso de consulta incompleta, acesso negado a outra área e viewport de 390 px. |
+| Retorno automático para Especificação | Um teste de integração em PostgreSQL isolado reproduziu a devolução do Dev e conferiu que a Especificação recebe o motivo e o plano anterior e que o Dev recebe o plano corrigido. [PR da correção](https://github.com/ZagoXD/enterprise-agent-platform/pull/10) |
+
+A publicação observada foi no portal local. O deploy de homologação corporativo permanece no [plano de migração](migracao.md).
+
+## Suíte de demonstração em 11/12/2026
+
+Ambiente local no fuso America/Sao_Paulo. Rust 1.99.1, Node 24, Docker Desktop 4.70.0, Compose 5.1.2, PostgreSQL 16.16 e Redis 7.
 
 | Verificação | Evidência |
 | --- | --- |
@@ -19,10 +47,4 @@ Os contratos com PostgreSQL podem ser executados com `cargo test -p enterprise-m
 
 Para repetir o navegador com extensões, execute `npm --prefix portal run test:e2e -- -g 'renders the dashboard'` com `E2E_URL` apontando para o build com os dois artefatos e `E2E_EXTENSIONS=1`. Configure `E2E_MUTATE_FIXTURE=1` somente sobre o Compose sintético de teste para validar o refresh real com uma nota temporária.
 
-## Integrações com credenciais
-
-A suíte roda sem chaves da OpenAI e sem instalação GitHub App. Preflight dos provedores, inferência paga, PR via App e merge de um PR real exigem credenciais do titular. O gateway real foi compilado e a validação do manifesto tem teste unitário. O caminho autenticado da GitHub App e respostas pagas não foram exercitados.
-
-## Escopo de validação
-
-Dev/QA processam duas receitas fixas. O isolamento medido é o verificador local dessas receitas. O fluxo não inclui edição livre, shell de agentes, webhook nem rebase automático. O Redis foi validado por prontidão; o sistema usa PostgreSQL na fila. Consulte [arquitetura](arquitetura.md) e [ADR](adr/001-stack-e-extensoes.md).
+Essa suíte de demonstração usa adaptadores simulados e duas receitas fixas. Os testes de isolamento nela exercitam o verificador local das receitas. O Redis foi validado por prontidão e a fila usa PostgreSQL. Consulte [arquitetura](arquitetura.md) e [ADR](adr/001-stack-e-extensoes.md).

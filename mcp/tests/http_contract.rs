@@ -101,6 +101,62 @@ async fn streamable_http_tool_calls_match_postgres_fixture_and_enforce_scope() {
     let restricted = client.rpc(&hr, "tools/list", json!({})).await;
     assert_eq!(restricted["tools"].as_array().unwrap().len(), 1);
 
+    let analyst = issue_token(
+        SECRET,
+        &Identity {
+            user_id: "contract-keyuser".into(),
+            area: "financeiro".into(),
+            all_read_tools: true,
+            branches: vec!["01".into(), "02".into()],
+            exp: time.timestamp() + 60,
+        },
+    );
+    let catalog = client
+        .tool(
+            &analyst,
+            "explore_erp_schema",
+            json!({"tables":["sales_items","receivables","cash_movements"]}),
+        )
+        .await;
+    let datasets = catalog["structuredContent"]["datasets"].as_array().unwrap();
+    assert_eq!(datasets.len(), 3);
+    assert!(datasets.iter().all(|dataset| dataset["columns"].is_array()));
+    let report = json!({
+        "query":{"table":"sales_items","dimensions":[{"column":"branch_id","alias":"branch","grain":"none"}],
+          "measures":[{"column":"revenue_cents","operation":"sum","alias":"revenue_cents"}],
+          "filters":[],"order_by":[]},
+        "branch_ids":["01"],"date_from":day,"date_to":day
+    });
+    let report_answer = client
+        .tool(&analyst, "query_erp_mirror", report.clone())
+        .await;
+    let expected_report: i64 = sqlx::query_scalar("SELECT sum(total_cents)::bigint FROM api.invoices WHERE branch_id='01' AND issued_on=$1::text::date")
+        .bind(&day).fetch_one(&pool).await.unwrap();
+    assert_eq!(report_answer["isError"], false);
+    assert_eq!(
+        report_answer["structuredContent"]["items"][0]["revenue_cents"],
+        expected_report
+    );
+    assert_eq!(report_answer["structuredContent"]["truncated"], false);
+    let mut denied = report.clone();
+    denied["branch_ids"] = json!(["03"]);
+    for (token, params) in [(&analyst, denied), (&hr, report.clone())] {
+        let error = client.tool(token, "query_erp_mirror", params).await;
+        assert_eq!(error["structuredContent"]["code"], "forbidden");
+    }
+    let mut limited = report;
+    limited["branch_ids"] = json!(["02", "01"]);
+    limited["limit"] = json!(1);
+    let limited = client.tool(&analyst, "query_erp_mirror", limited).await;
+    assert_eq!(limited["structuredContent"]["truncated"], true);
+    assert_eq!(
+        limited["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
     let branches = client.tool(&sales, "list_branches", json!({})).await;
     assert_eq!(
         branches["structuredContent"]["items"]

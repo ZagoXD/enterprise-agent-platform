@@ -12,10 +12,10 @@
 | `./scripts/sandbox.ps1 reset-demo -ConfirmReset` | Apaga volumes do sandbox local e recria os dados |
 | `docker compose logs --tail=100 portal mcp spec dev qa gateway merge` | Consulta logs dos processos |
 
-O volume PostgreSQL recebe o período de 90 dias no primeiro start. Para trazer os fixtures para a data local, execute:
+O PostgreSQL local mantém `portal_db` e `espelho_bi` como bancos lógicos separados, com papéis distintos. Ao subir um volume da versão anterior, o script interrompe os consumidores, renomeia `erp_mock_db` para `espelho_bi` e troca o nome na URL local do `.env`. O mesmo volume e os registros já existentes são preservados. O seed completa uma janela de aproximadamente 450 dias e mantém os dados já inseridos. Para trazer os fixtures para a data local, execute:
 
 ```powershell
-docker compose exec -T postgres psql -U postgres -d erp_mock_db -c "SELECT fixture.seed_demo((now() AT TIME ZONE 'America/Sao_Paulo')::date);"
+./scripts/sandbox.ps1 seed
 ```
 
 Para testar atualização do dashboard com nova nota sintética, use uma referência inédita e aguarde o refresh em até 30 segundos. Repetir a referência preserva o total.
@@ -23,7 +23,7 @@ Para testar atualização do dashboard com nova nota sintética, use uma referê
 Para criar um dashboard, peça um rascunho no chat da área e clique em **Aprovar e executar**. O agente de especificação consulta o esquema do espelho e as referências do repositório, registra um plano técnico no cartão e encaminha a tarefa para **Prontas**. O Dev recebe o card e o plano, implementa a extensão da área e executa as consultas de validação. O QA repete as verificações da revisão antes do PR. Keyusers podem consultar todas as fontes expostas no espelho e selecionar uma ou mais filiais. A publicação só altera a área de origem e a conexão com o espelho é somente leitura.
 
 ```powershell
-docker compose exec -T postgres psql -U postgres -d erp_mock_db -c "SELECT fixture.add_demo_invoice('01', (now() AT TIME ZONE 'America/Sao_Paulo')::date, 'refresh-check-1', 12345);"
+docker compose exec -T postgres psql -U postgres -d espelho_bi -c "SELECT fixture.add_demo_invoice('01', (now() AT TIME ZONE 'America/Sao_Paulo')::date, 'refresh-check-1', 12345);"
 ```
 
 - **Pausa e recuperação.** A TI pode pausar a fila, interromper novas publicações e revisar tarefas bloqueadas. Após reinício, o worker passa a reconhecer apenas leases vigentes. Em modo real, confira o PR existente e o SHA antes de reenviar.
@@ -51,7 +51,7 @@ docker compose exec -T postgres psql -U postgres -d erp_mock_db -c "SELECT fixtu
 | Identidade | Autenticação e permissões corporativas que resolvam usuário, papel, área de origem e filiais. O sandbox usa contas sintéticas. |
 | Persistência | Migrações do portal, incluindo histórico, projetos, preferências, resumos, tarefas, revisões, jobs, leases e uso. Separe este PostgreSQL do acesso ao espelho. |
 | Espelho | Credencial `ERP_DATABASE_URL` com acesso somente leitura às fontes de dados expostas. Mapeie as views de `data_app` e o cadastro de filiais para o esquema real. Preserve os filtros e os limites de consulta no servidor. |
-| Chat e memória | Chave `OPENAI_CHAT_API_KEY`, modelo `OPENAI_CHAT_MODEL` e controles de memória por usuário. O histórico e os resumos ficam no PostgreSQL do portal. |
+| Chat e memória | Chave `OPENAI_CHAT_API_KEY`, modelos `OPENAI_CHAT_MODEL` e `OPENAI_CHAT_ANALYSIS_MODEL`, e controles de memória por usuário. O histórico e os resumos ficam no PostgreSQL do portal. |
 | Especificação e Dev | Chave `OPENAI_AGENTS_API_KEY`, modelos `OPENAI_SPEC_MODEL` e `OPENAI_DEV_MODEL`, limites de custo e política de `skills/technical-specification.md`. O Dev recebe o plano e o catálogo do espelho. |
 | QA, CI e merge | Validação do manifesto e dos SELECTs, GitHub App com credenciais no gateway e check obrigatório `verify` nas regras da branch base. O gateway publica o manifesto no caminho autorizado da área e confirma o merge. |
 

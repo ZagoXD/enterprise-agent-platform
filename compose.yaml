@@ -63,7 +63,7 @@ services:
       - postgres-data:/var/lib/postgresql/data
       - ./infra/postgres:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U postgres -d erp_mock_db"]
+      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U postgres -d portal_db"]
       interval: 3s
       timeout: 3s
       retries: 40
@@ -108,6 +108,8 @@ services:
       APP_URL: ${APP_URL:-http://localhost:8080}
       OPENAI_CHAT_API_KEY: ${OPENAI_CHAT_API_KEY:-}
       OPENAI_CHAT_MODEL: ${OPENAI_CHAT_MODEL:-}
+      OPENAI_CHAT_ANALYSIS_MODEL: ${OPENAI_CHAT_ANALYSIS_MODEL-gpt-6.2-sol}
+      CHAT_ANALYSIS_REASONING_EFFORT: ${CHAT_ANALYSIS_REASONING_EFFORT:-medium}
       CHAT_COMPACTION_LLM: ${CHAT_COMPACTION_LLM:-true}
       MAX_DAILY_COST_USD: ${MAX_DAILY_COST_USD:-10.00}
       MAX_MONTHLY_COST_USD: ${MAX_MONTHLY_COST_USD:-70.00}

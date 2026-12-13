@@ -98,6 +98,7 @@ fn build_catalog() -> Vec<Value> {
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
         })
     })
+    .chain(crate::analytics::tools())
     .collect()
 }
 
