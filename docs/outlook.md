@@ -1,6 +1,6 @@
 # Vínculo do Outlook
 
-No sandbox, abra **Vínculos** no menu da conta. O modo `mock` oferece uma caixa de entrada fictícia e guarda os envios de teste em uma área do banco do portal. Abra **Outlook** no chat para consultar mensagens, resumir não lidos, preparar respostas e escrever e-mails. A prévia mostra remetente, destinatários, assunto e texto editável. O envio depende do botão **Confirmar envio**.
+No sandbox, abra **Vínculos** no menu da conta. Depois de conectar, use o **Assistente** geral. Por exemplo, pergunte “Pode checar meus últimos 5 e-mails?”, “Resuma os e-mails não lidos” ou “Quero escrever um e-mail no Outlook”. Também é possível abrir uma mensagem e preparar uma resposta. A prévia mostra remetente, destinatários, assunto e texto editável. O envio depende do botão **Confirmar envio**. O modo `mock` oferece uma caixa de entrada fictícia e guarda os envios de teste no banco do portal.
 
 ## Piloto com conta pessoal
 
@@ -23,12 +23,16 @@ Para outra instalação, prepare `OUTLOOK_AUTHORITY=consumers`, `OUTLOOK_ALLOWED
 $outlookTokenKey = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).TrimEnd('=').Replace('+','-').Replace('/','_')
 ```
 
-Em [Vínculos](http://localhost:8080/#/vinculos), clique em **Vincular Outlook**, faça o login e revise as permissões apresentadas pela Microsoft. O servidor verifica a conta pela API `/me`. Para validar a caixa use **Caixa de entrada**. Para testar envio, use um texto de teste e a própria conta como destinatário, confirme a prévia e confira **Itens enviados**. Conferir a integração local com `.\scripts\sandbox.ps1 outlook` dispensa login e funciona também no modo simulado.
+Em [Vínculos](http://localhost:8080/#/vinculos), clique em **Vincular Outlook**, faça o login e revise as permissões apresentadas pela Microsoft. O servidor verifica a conta pela API `/me`. Para validar a caixa, no Assistente peça os cinco e-mails mais recentes. Para testar envio, use um texto de teste e a própria conta como destinatário, confirme a prévia e peça ao Assistente os últimos itens enviados. Conferir a integração local com `.\scripts\sandbox.ps1 outlook` dispensa login e funciona também no modo simulado.
 
 ## Aplicação na Okubo
 
 O sandbox usa login local e um endereço autorizado para o piloto. Na Okubo, use o tenant corporativo como autoridade e associe a identidade delegada do Graph à identidade Entra do usuário autenticado pelo portal. Para a implantação web, registre o callback HTTPS na plataforma **Web** e forneça a credencial do app pelo gerenciador de segredos. Preserve a confirmação de cada envio e o vínculo por sessão.
 
-O servidor usa Authorization Code com PKCE e criptografa as credenciais armazenadas no banco do portal. A vinculação fica associada à sessão e é removida ao sair ou desvincular. A conversa de Outlook é mantida separada do histórico e da memória do chat geral. Ao pedir resumo ou ajuda para escrever uma resposta, o modelo OpenAI recebe os trechos de mensagens relevantes àquele pedido.
+O servidor usa Authorization Code com PKCE e criptografa as credenciais armazenadas no banco do portal. A vinculação fica associada à sessão e é removida ao sair ou desvincular. O Assistente e o endpoint autenticado `/api/outlook/mcp` usam o mesmo executor de ferramentas. O MCP lista, lê e prepara prévias com a autorização da sessão do portal. A confirmação de envio usa a rota autenticada do cartão no chat. Pedidos e respostas do Outlook aparecem na conversa ativa e não entram no histórico persistido ou na memória. Ao pedir resumo ou ajuda para escrever uma resposta, o modelo OpenAI recebe os trechos de mensagens relevantes àquele pedido.
+
+## Validação no sandbox
+
+Em 13/12/2026, uma conta Hotmail foi vinculada ao sandbox por consentimento delegado. No Assistente geral, a consulta devolveu cinco mensagens pelo Microsoft Graph. O Assistente preparou uma mensagem de teste para a mesma conta, o Graph aceitou após a confirmação e o conteúdo foi conferido em Itens enviados. O teste Playwright com caixa simulada também verificou isolamento entre sessões, bloqueio de envio repetido, ausência da mensagem no histórico e bloqueio de consulta depois do desvínculo.
 
 Referências da Microsoft sobre [registro de apps](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app), [Authorization Code e PKCE](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow), [consulta de mensagens](https://learn.microsoft.com/en-us/graph/api/user-list-messages?view=graph-rest-1.0) e [envio de respostas](https://learn.microsoft.com/en-us/graph/api/message-reply?view=graph-rest-1.0).

@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowUp, Bot, ClipboardCheck, FileText, GitPullRequest, History, Plus, Sparkles, StopCircle, X } from 'lucide-react'
 import { query } from './api'
 import { areaNames } from './areas'
-import { readChat, type ChatMessage, type ContextSource, type Draft, type ToolResult } from './chatProtocol'
+import { readChat, type ChatMessage, type ContextSource, type Draft, type OutlookAction, type ToolResult } from './chatProtocol'
 import { brl, dateTime, externalUrl, number, shortDate, statusLabel, statusTone } from './model'
+import { OutlookCard } from './Outlook'
 import { Badge, Empty, ErrorBox, Loading, PageHead, useQuery } from './shared'
 import { canDevelop, useWorkspace } from './workspace'
 
@@ -93,7 +94,10 @@ function contextHref(source: ContextSource) {
   return '#/chat/' + source.area + '/' + source.id
 }
 
-function Message({ message, action, execute = false, track = false }: { message: ChatMessage; action?: () => void; execute?: boolean; track?: boolean }) {
+function Message({ message, action, askOutlook, busy = false, execute = false, track = false }: {
+  message: ChatMessage; action?: () => void; askOutlook?: (text: string, action: OutlookAction) => void;
+  busy?: boolean; execute?: boolean; track?: boolean;
+}) {
   const own = message.role === 'user'
   return <div className={'message' + (own ? ' user-message' : '')}>
     {!own && <div className="bot-avatar"><Bot size={17} /></div>}
@@ -101,9 +105,10 @@ function Message({ message, action, execute = false, track = false }: { message:
       {message.text && <div className="bubble">{message.text.split(/(\*\*[^*]+\*\*)/g).map((part, index) =>
         part.startsWith('**') && part.endsWith('**') ? <strong key={index}>{part.slice(2, -2)}</strong> : part,
       )}</div>}
-      {message.source && <Badge>{{ openai: 'OpenAI', catalog: 'Catálogo do sandbox', hub: 'Development Hub' }[message.source]}</Badge>}
+      {message.source && message.source !== 'outlook' && <Badge>{{ openai: 'OpenAI', catalog: 'Catálogo do sandbox', hub: 'Development Hub' }[message.source]}</Badge>}
       {message.model && <Badge>{message.planning ? 'Planejamento · ' + message.model : message.analysis ? 'Análise · ' + message.model : message.model}</Badge>}
       {message.tool && <ToolCard tool={message.tool} />}
+      {message.outlook && <OutlookCard result={message.outlook} ask={askOutlook} busy={busy} />}
       {message.query_sources && message.query_sources.length > 0 && <details className="detail-block">
         <summary>Consultas ao espelho ({message.query_sources.length})</summary>
         <ul>{message.query_sources.map(({ source, filters, as_of, truncated }, index) => {
@@ -243,7 +248,7 @@ export function Chat({ embedded = false, onClose, initialConversation = '' }: { 
     finally { setPaging(false) }
   }
 
-  async function send(text: string, approval?: ProposalApproval) {
+  async function send(text: string, approval?: ProposalApproval, outlook?: OutlookAction) {
     const value = text.trim()
     if (!value || controller.current || projectBusy || paging) return
     const signal = new AbortController()
@@ -260,8 +265,9 @@ export function Chat({ embedded = false, onClose, initialConversation = '' }: { 
         headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json' },
         body: JSON.stringify(temporary ? {
           area, text: value, temporary: true,
-          temporary_history: previous.slice(-24).map(({ role, text }) => ({ role, text })),
-        } : { area, text: value, conversation_id: activeConversation, project_id: activeConversation ? undefined : projectId || undefined, ...approval }),
+          temporary_history: previous.filter((message) => !message.private).slice(-24).map(({ role, text }) => ({ role, text })),
+          outlook,
+        } : { area, text: value, conversation_id: activeConversation, project_id: activeConversation ? undefined : projectId || undefined, outlook, ...approval }),
         signal: signal.signal,
       })
       const result = await readChat(response, (piece) => {
@@ -272,7 +278,7 @@ export function Chat({ embedded = false, onClose, initialConversation = '' }: { 
           conversationRef.current = result.conversation_id
           setConversation(result.conversation_id)
         }
-        setLocal([...previous, { role: 'user', text: value }, { ...result, role: 'assistant' }])
+        setLocal([...previous, { role: 'user', text: value, private: result.private }, { ...result, role: 'assistant' }])
         if (result.draft) setConfirmed(false)
       }
     } catch (caught) {
@@ -309,7 +315,7 @@ export function Chat({ embedded = false, onClose, initialConversation = '' }: { 
   }
 
   return <div className={embedded ? 'chat-embedded' : 'chat-page'}>
-    {!embedded && <PageHead title="Assistente" description="Consulte dados do ERP, tire dúvidas sobre o playbook e refine solicitações." actions={<Badge tone="purple">{areaNames[area]}</Badge>} />}
+    {!embedded && <PageHead title="Assistente" description="Consulte o ERP, o playbook e seu Outlook vinculado." actions={<Badge tone="purple">{areaNames[area]}</Badge>} />}
     {embedded && <header className="drawer-head"><div className="tool-head"><div className="bot-avatar"><Sparkles size={17} /></div><div><strong>Assistente</strong><p>{areaNames[area]}</p></div></div>
       <button className="icon-button" type="button" aria-label="Fechar assistente" onClick={onClose}><X size={19} /></button></header>}
     <div className="panel chat-panel">
@@ -318,7 +324,7 @@ export function Chat({ embedded = false, onClose, initialConversation = '' }: { 
         <button className="button compact" disabled={busy || paging || projectBusy} onClick={() => select('new')}><Plus size={16} />Nova conversa</button>
         <button className="button compact" aria-pressed={temporary} disabled={busy || paging || projectBusy}
           onClick={() => { select('new', !temporary); setProjectForm(false) }}>Chat temporário</button>
-        <a href="#/outlook" className="button compact">Outlook</a>
+        <a href="#/vinculos" className="button compact">Vínculos</a>
         <span className="spacer" /><Badge tone={session.mode.llm === 'mock' ? 'amber' : 'green'}>{session.mode.llm === 'mock' ? 'LLM mock' : 'LLM ativo'}</Badge>
       </div>
       <div className="chat-grid">
@@ -360,7 +366,8 @@ export function Chat({ embedded = false, onClose, initialConversation = '' }: { 
               <Empty title="Como posso ajudar?" description={'Consultas e propostas em ' + areaNames[area] + '.'} icon={Sparkles} />
               <div className="suggestions">{(suggestions[area] ?? defaultSuggestions).map((text) => <button className="button" key={text} onClick={() => void send(text)}>{text}</button>)}</div>
             </div>}
-            {messages.map((message, index) => <Message key={message.id ?? index} message={message} execute={execute} track={index === latestGenerated}
+            {messages.map((message, index) => <Message key={message.id ?? index} message={message} execute={execute} track={index === latestGenerated} busy={busy}
+              askOutlook={(text, outlook) => void send(text, undefined, outlook)}
               action={proposal?.id && proposal.revision != null && index === latestProposal &&
                 !busy && !confirmed && !taskExists && canDevelop(session.role) ? () => void confirm() : undefined} />)}
             {streaming && <Message message={{ role: 'assistant', text: streaming }} />}

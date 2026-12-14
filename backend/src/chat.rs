@@ -1,7 +1,7 @@
 use crate::{
     ApiError, ApiResult, App,
     auth::{Session, User},
-    bad, forbidden, hub, knowledge, llm, memory_context, missing,
+    bad, forbidden, hub, knowledge, llm, memory_context, missing, outlook,
 };
 use axum::{
     Extension, Json, Router,
@@ -121,6 +121,7 @@ struct ChatInput {
     proposal_id: Option<Uuid>,
     proposal_revision: Option<i32>,
     project_id: Option<Uuid>,
+    outlook: Option<outlook::ChatAction>,
     #[serde(default)]
     temporary: bool,
     #[serde(default)]
@@ -164,7 +165,7 @@ async fn chat(
     {
         let stream = async_stream::stream! {
             let (sender,mut receiver)=tokio::sync::mpsc::channel(32);
-            let pending=reply(&app,&session.user,input,Some(&sender));
+            let pending=reply(&app,&session,input,Some(&sender));
             tokio::pin!(pending);
             let mut streamed=false;
             let data=loop{
@@ -196,20 +197,35 @@ async fn chat(
             .keep_alive(axum::response::sse::KeepAlive::default())
             .into_response());
     }
-    Ok(Json(reply(&app, &session.user, input, None).await?).into_response())
+    Ok(Json(reply(&app, &session, input, None).await?).into_response())
 }
 
 async fn reply(
     app: &App,
-    user: &User,
+    session: &Session,
     input: ChatInput,
     deltas: Option<&tokio::sync::mpsc::Sender<String>>,
 ) -> ApiResult<Value> {
+    let user = &session.user;
     let area = input.area.as_str();
     let text = input.text.trim();
     let words = text.to_lowercase();
     let normalized = words.trim_end_matches(['.', '!', ' ']);
     let blocked_development = !can_plan_development(user) && requests_development(normalized);
+    if input.outlook.is_some() || outlook::matches_chat(text) {
+        if let Some(id) = input.conversation_id {
+            conversation(app, user, area, id).await?;
+        }
+        return outlook::chat_turn(
+            app,
+            session,
+            area,
+            text,
+            input.outlook,
+            input.conversation_id,
+        )
+        .await;
+    }
     if input.temporary {
         let mut data = if blocked_development {
             json!({"text":DEVELOPMENT_DENIED})

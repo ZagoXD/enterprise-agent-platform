@@ -373,15 +373,25 @@ pub(super) async fn messages(
     link: &Link,
     sent: bool,
     unread: bool,
+    limit: u8,
 ) -> ApiResult<Vec<Message>> {
     let folder = if sent { "sentitems" } else { "inbox" };
     let mut url = graph_url(&["me", "mailFolders", folder, "messages"])?;
     url.query_pairs_mut()
-        .append_pair("$top", "8")
+        .append_pair("$top", &limit.to_string())
         .append_pair("$select", FIELDS);
     if unread && !sent {
         url.query_pairs_mut()
             .append_pair("$filter", "isRead eq false");
+    } else {
+        url.query_pairs_mut().append_pair(
+            "$orderby",
+            if sent {
+                "sentDateTime desc"
+            } else {
+                "receivedDateTime desc"
+            },
+        );
     }
     let result = graph_get(app, url, &access(app, link).await?).await?;
     Ok(result["value"]

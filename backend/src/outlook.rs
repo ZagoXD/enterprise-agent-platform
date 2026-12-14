@@ -1,4 +1,5 @@
 mod graph;
+mod mcp;
 
 use crate::{ApiError, ApiResult, App, auth::Session, bad, config, llm, missing};
 use axum::{
@@ -20,7 +21,7 @@ pub fn routes() -> Router<App> {
         .route("/api/outlook", get(status).delete(disconnect))
         .route("/api/outlook/connect", post(connect))
         .route("/api/outlook/callback", get(callback))
-        .route("/api/outlook/assistant", post(assistant))
+        .route("/api/outlook/mcp", post(mcp::http))
         .route("/api/outlook/drafts/{id}/send", post(send))
         .route("/api/outlook/drafts/{id}", delete(discard))
 }
@@ -295,16 +296,20 @@ async fn messages(
     link: &Link,
     sent: bool,
     unread: bool,
+    limit: u8,
 ) -> ApiResult<Vec<Message>> {
     if link.provider == "graph" {
-        return graph::messages(app, link, sent, unread).await;
+        return graph::messages(app, link, sent, unread, limit).await;
     }
     if !sent {
-        return Ok(mock_inbox(session, link));
+        return Ok(mock_inbox(session, link)
+            .into_iter()
+            .take(usize::from(limit))
+            .collect());
     }
     let values: Vec<(Uuid, String, String, String, chrono::DateTime<Utc>)> =
-        sqlx::query_as("SELECT id,recipient,subject,body,sent_at FROM outlook_mock_sent WHERE user_id=$1 ORDER BY sent_at DESC LIMIT 8")
-            .bind(session.user.id).fetch_all(&app.db).await?;
+        sqlx::query_as("SELECT id,recipient,subject,body,sent_at FROM outlook_mock_sent WHERE user_id=$1 ORDER BY sent_at DESC LIMIT $2")
+            .bind(session.user.id).bind(i64::from(limit)).fetch_all(&app.db).await?;
     Ok(values
         .into_iter()
         .map(|(id, recipient, subject, body, date)| Message {
@@ -321,7 +326,7 @@ async fn messages(
 }
 
 async fn read(app: &App, session: &Session, link: &Link, id: &str) -> ApiResult<Message> {
-    if id.is_empty() || id.len() > 1800 {
+    if id.is_empty() || id.len() > 1800 || matches!(id, "." | "..") {
         return Err(bad("Selecione um e-mail válido."));
     }
     if link.provider == "graph" {
@@ -333,20 +338,29 @@ async fn read(app: &App, session: &Session, link: &Link, id: &str) -> ApiResult<
     {
         return Ok(message);
     }
-    messages(app, session, link, true, false)
-        .await?
-        .into_iter()
-        .find(|message| message.id == id)
-        .ok_or_else(missing)
+    let sent_id = Uuid::parse_str(id).map_err(|_| missing())?;
+    let (recipient, subject, body, date): (String, String, String, chrono::DateTime<Utc>) =
+        sqlx::query_as("SELECT recipient,subject,body,sent_at FROM outlook_mock_sent WHERE id=$1 AND user_id=$2")
+            .bind(sent_id).bind(session.user.id).fetch_optional(&app.db).await?.ok_or_else(missing)?;
+    Ok(Message {
+        id: id.into(),
+        from: link.mailbox.clone(),
+        subject,
+        body,
+        recipients: vec![recipient],
+        reply_to: vec![],
+        received_at: date.to_rfc3339(),
+        read: true,
+    })
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Prompt {
-    text: String,
-    message_id: Option<String>,
-    to: Option<String>,
-    subject: Option<String>,
+pub(crate) struct ChatAction {
+    pub kind: String,
+    pub message_id: Option<String>,
+    pub to: Option<String>,
+    pub subject: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -357,116 +371,210 @@ struct SendDraft {
 }
 
 fn compose_intent(words: &str) -> bool {
-    ["respond", "redig", "rascunh", "envie", "escrev"]
-        .iter()
-        .any(|term| words.contains(term))
+    static COMPOSE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\b(?:responda|responder|redija|redigir|rascunh[eo]|envie|enviar|escreva|escrever|mande|mandar)\b").unwrap()
+    });
+    COMPOSE.is_match(words)
 }
 
-async fn assistant(
-    State(app): State<App>,
-    Extension(session): Extension<Session>,
-    Json(input): Json<Prompt>,
-) -> ApiResult<Json<Value>> {
-    let text = input.text.trim();
-    if text.is_empty() || text.chars().count() > 2500 {
-        return Err(bad("Use uma mensagem de 1 a 2500 caracteres."));
+async fn prepare(
+    app: &App,
+    session: &Session,
+    link: &Link,
+    text: &str,
+    action: ChatAction,
+) -> ApiResult<Value> {
+    if text.trim().is_empty() || text.chars().count() > 5000 {
+        return Err(bad("Use uma mensagem de 1 a 5000 caracteres."));
     }
-    let link = linked(&app, &session).await?.ok_or(DISCONNECTED)?;
-    let words = text.to_lowercase();
-    let new_message = input.to.is_some();
-    if new_message || compose_intent(&words) {
-        let (draft, source) = if let Some(address) = input.to {
-            let address = mailbox(&address).ok_or(bad("Informe um destinatário válido."))?;
-            let subject = input.subject.unwrap_or_default().trim().to_owned();
-            if subject.is_empty() || subject.chars().count() > 180 || subject.contains(['\r', '\n'])
-            {
-                return Err(bad("Informe um assunto com até 180 caracteres."));
-            }
-            (
-                SendDraft {
-                    recipients: vec![address],
-                    subject,
-                    reply_to: None,
-                },
-                None,
-            )
+    let new_message = action.to.is_some();
+    let (draft, source) = if let Some(address) = action.to {
+        let address = mailbox(&address).ok_or(bad("Informe um destinatário válido."))?;
+        let subject = action.subject.unwrap_or_default().trim().to_owned();
+        if subject.is_empty() || subject.chars().count() > 180 || subject.contains(['\r', '\n']) {
+            return Err(bad("Informe um assunto com até 180 caracteres."));
+        }
+        (
+            SendDraft {
+                recipients: vec![address],
+                subject,
+                reply_to: None,
+            },
+            None,
+        )
+    } else {
+        let id = action
+            .message_id
+            .ok_or(bad("Selecione o e-mail ao qual deseja responder."))?;
+        let original = read(app, session, link, &id).await?;
+        let recipients = if original.reply_to.is_empty() {
+            vec![original.from.clone()]
         } else {
-            let id = input
-                .message_id
-                .ok_or(bad("Selecione o e-mail ao qual deseja responder."))?;
-            let original = read(&app, &session, &link, &id).await?;
-            let recipients = if original.reply_to.is_empty() {
-                vec![original.from.clone()]
-            } else {
-                original.reply_to.clone()
-            };
-            if recipients.iter().any(String::is_empty) {
-                return Err(bad(
-                    "O e-mail selecionado não informa destinatário para a resposta.",
-                ));
-            }
-            let subject = if original.subject.to_ascii_lowercase().starts_with("re:") {
-                original.subject.clone()
-            } else {
-                format!("Re: {}", original.subject)
-            };
-            (
-                SendDraft {
-                    recipients,
-                    subject,
-                    reply_to: Some(id),
-                },
-                Some(original),
-            )
+            original.reply_to.clone()
         };
-        let literal = text
-            .split_once(':')
-            .filter(|(command, _)| compose_intent(&command.to_lowercase()))
-            .map(|(_, content)| content.trim())
-            .filter(|content| !content.is_empty());
-        let body = match literal {
-            Some(content) => content.to_owned(),
-            None if new_message => text.to_owned(),
-            None if app.llm_mode == "real" => {
-                llm::outlook_text(&app, &session.user.area, text, json!(source), true).await?
-            }
-            None => text.to_owned(),
+        if recipients.iter().any(String::is_empty) {
+            return Err(bad(
+                "O e-mail selecionado não informa destinatário para a resposta.",
+            ));
+        }
+        let subject = if original.subject.to_ascii_lowercase().starts_with("re:") {
+            original.subject.clone()
+        } else {
+            format!("Re: {}", original.subject)
         };
-        let id = Uuid::new_v4();
-        sqlx::query("DELETE FROM outlook_drafts WHERE link_id=$1 AND expires_at<now()")
-            .bind(link.id)
-            .execute(&app.db)
-            .await?;
-        sqlx::query("INSERT INTO outlook_drafts(id,link_id,payload) VALUES($1,$2,$3)")
-            .bind(id)
-            .bind(link.id)
-            .bind(graph::seal(&link.provider, id, &draft)?)
-            .execute(&app.db)
-            .await?;
-        return Ok(Json(
-            json!({"draft":{"id":id,"from":link.mailbox,"to":draft.recipients,"subject":draft.subject,"body":body}}),
-        ));
-    }
-    let selected = input.message_id.filter(|_| !words.contains("liste"));
-    let source = match selected {
-        Some(id) => vec![read(&app, &session, &link, &id).await?],
-        None => {
-            messages(
-                &app,
-                &session,
-                &link,
-                words.contains("enviados"),
-                words.contains("não lidos") || words.contains("nao lidos"),
+        (
+            SendDraft {
+                recipients,
+                subject,
+                reply_to: Some(id),
+            },
+            Some(original),
+        )
+    };
+    let literal = text
+        .split_once(':')
+        .filter(|(command, _)| !new_message && compose_intent(&command.to_lowercase()))
+        .map(|(_, content)| content.trim())
+        .filter(|content| !content.is_empty());
+    let body = match literal {
+        Some(content) => content.to_owned(),
+        None if new_message => text.to_owned(),
+        None if app.llm_mode == "real" => {
+            llm::outlook_text(
+                app,
+                &session.user.area,
+                text,
+                json!(source.map(|message| message.model_context())),
+                true,
             )
             .await?
         }
+        None => text.to_owned(),
     };
-    let output = if words.contains("resum") && !source.is_empty() && app.llm_mode == "real" {
-        llm::outlook_text(&app, &session.user.area, text, json!(source), false).await?
-    } else {
-        String::new()
+    let id = Uuid::new_v4();
+    sqlx::query("DELETE FROM outlook_drafts WHERE link_id=$1 AND expires_at<now()")
+        .bind(link.id)
+        .execute(&app.db)
+        .await?;
+    sqlx::query("INSERT INTO outlook_drafts(id,link_id,payload) VALUES($1,$2,$3)")
+        .bind(id)
+        .bind(link.id)
+        .bind(graph::seal(&link.provider, id, &draft)?)
+        .execute(&app.db)
+        .await?;
+    Ok(
+        json!({"draft":{"id":id,"from":link.mailbox,"to":draft.recipients,"subject":draft.subject,"body":body}}),
+    )
+}
+
+impl Message {
+    fn model_context(&self) -> Value {
+        json!({"subject":self.subject,"from":self.from,"body":self.body})
+    }
+}
+
+pub(crate) fn matches_chat(text: &str) -> bool {
+    static MAILBOX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\b(?:e[- ]?mails|outlook|hotmail|caixa de (?:entrada|correio)|itens enviados|mensagens não lidas)\b|\b(?:enviar|envie|responder|responda|escreva|escrever|mandar|mande|redija|rascunho|último|ultimo|meu)\b.*\be[- ]?mail\b").unwrap()
+    });
+    let words = text.to_lowercase();
+    !crate::chat::development_intent(&words) && MAILBOX.is_match(&words)
+}
+
+pub(crate) async fn chat_turn(
+    app: &App,
+    session: &Session,
+    area: &str,
+    text: &str,
+    action: Option<ChatAction>,
+    conversation: Option<Uuid>,
+) -> ApiResult<Value> {
+    use mcp::{Call, List, ResultData};
+    static COUNT: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\b[0-9]{1,3}\b").unwrap());
+    let words = text.to_lowercase();
+    let mut answer = json!({"source":"outlook","conversation_id":conversation,"private":true});
+    let action = action.or_else(|| {
+        compose_intent(&words).then(|| ChatAction {
+            kind: "compose".into(),
+            message_id: None,
+            to: None,
+            subject: None,
+        })
+    });
+    let sent = words.contains("enviados");
+    let summary = words.contains("resum");
+    let detail = action.as_ref().is_some_and(|action| action.kind == "read");
+    let call = match action {
+        Some(action) if action.kind == "compose" => {
+            if linked(app, session).await?.is_some() {
+                answer["text"] = json!("Preencha a mensagem abaixo para revisar antes do envio.");
+                answer["outlook"] = json!({"compose":true});
+            } else {
+                answer["text"] = json!("Vincule seu Outlook para preparar um e-mail.");
+                answer["outlook"] = json!({"link_required":true});
+            }
+            return Ok(answer);
+        }
+        Some(action) if action.kind == "read" => {
+            Call::Read(action.message_id.ok_or(bad("Selecione um e-mail."))?)
+        }
+        Some(action) if action.kind == "prepare" => Call::Prepare {
+            text: text.into(),
+            action,
+        },
+        Some(_) => return Err(bad("Ação de Outlook inválida.")),
+        None => Call::List(List {
+            limit: COUNT
+                .find(&words)
+                .and_then(|number| number.as_str().parse::<u16>().ok())
+                .unwrap_or(5)
+                .clamp(1, 20) as u8,
+            sent,
+            unread: words.contains("não lidos") || words.contains("nao lidos"),
+        }),
     };
-    Ok(Json(json!({"text":output,"messages":source})))
+    let data = match mcp::call(app, session, call).await {
+        Ok(data) => data,
+        Err(error) if error.0 == StatusCode::CONFLICT => {
+            answer["text"] = json!(error.1);
+            answer["outlook"] = json!({"link_required":true});
+            return Ok(answer);
+        }
+        Err(error) => return Err(error),
+    };
+    match data {
+        ResultData::Draft(draft) => {
+            answer["text"] = json!("Revise o e-mail abaixo antes de confirmar o envio.");
+            answer["outlook"] = draft;
+        }
+        ResultData::Messages(messages) => {
+            let result = if summary && !messages.is_empty() && app.llm_mode == "real" {
+                let context = messages
+                    .iter()
+                    .map(Message::model_context)
+                    .collect::<Vec<_>>();
+                llm::outlook_text(app, area, text, json!(context), false).await?
+            } else if messages.is_empty() {
+                "Não encontrei e-mails nessa caixa com esse filtro.".into()
+            } else if detail {
+                "Aqui está o e-mail que você selecionou.".into()
+            } else {
+                format!(
+                    "Encontrei {} e-mail(s) {} no seu Outlook.",
+                    messages.len(),
+                    if sent {
+                        "enviado(s)"
+                    } else {
+                        "na caixa de entrada"
+                    }
+                )
+            };
+            answer["text"] = json!(result);
+            answer["outlook"] = json!({"messages":messages,"detail":detail,"sent":sent});
+        }
+    }
+    Ok(answer)
 }
 
 #[derive(Deserialize)]
@@ -546,4 +654,23 @@ async fn discard(
         .execute(&app.db)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_routes_mailbox_actions_without_capturing_erp_contacts_or_screen_requests() {
+        assert!(matches_chat("Pode checar meus ultimos 5 emails?"));
+        assert!(matches_chat("Gere um rascunho de e-mail para revisão"));
+        assert!(matches_chat("Consulte meus últimos e-mails enviados"));
+        assert!(!matches_chat(
+            "Qual é o e-mail do cliente cadastrado no ERP?"
+        ));
+        assert!(!matches_chat(
+            "Quero criar uma tela com os e-mails enviados"
+        ));
+        assert!(!compose_intent("consulte meus últimos e-mails enviados"));
+    }
 }

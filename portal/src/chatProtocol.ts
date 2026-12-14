@@ -29,12 +29,27 @@ export type QuerySource = {
   truncated?: boolean | null
 }
 export type ContextSource = { kind: 'chat' | 'project_chat' | 'memory' | 'playbook'; id: string; title: string; area: string }
+export type OutlookAction =
+  | { kind: 'read'; message_id: string }
+  | { kind: 'prepare'; message_id: string }
+  | { kind: 'prepare'; to: string; subject: string }
+export type OutlookDraft = { id: string; from: string; to: string[]; subject: string; body: string }
+export type OutlookTurn = {
+  messages?: Array<{ id: string; subject: string; from: string; received_at: string; body: string }>
+  draft?: OutlookDraft
+  compose?: boolean
+  detail?: boolean
+  sent?: boolean
+  link_required?: boolean
+}
 export type ChatResult = {
   text: string
   conversation_id: string | null
   draft?: Draft | null
   proposal_discussion?: boolean
-  source?: 'openai' | 'catalog' | 'hub'
+  source?: 'openai' | 'catalog' | 'hub' | 'outlook'
+  private?: boolean
+  outlook?: OutlookTurn
   task?: { id: string; code?: string; title?: string; status?: string; kind?: string } | null
   tool?: ToolResult | null
   model?: string

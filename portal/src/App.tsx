@@ -9,7 +9,7 @@ import { areas, areaNames, samples, type Area } from './areas'
 import { Chat } from './Chat'
 import { Activity, Home, Technology } from './Home'
 import { Hub, TaskDetail, Workers } from './Hub'
-import { Connections, OutlookAssistant } from './Outlook'
+import { Connections } from './Outlook'
 import { Audit, Files, Memory, Playbook } from './Resources'
 import { ArrowLink, Badge, DataTable, Empty, ErrorBox, Loading, PageHead, SectionHead } from './shared'
 import { GeneratedApp, usePublishedApps } from './modules/GeneratedApps'
@@ -172,7 +172,7 @@ function Workspace({ session, signedOut }: { session: Session; signedOut: () => 
   const requestedArea = (page === 'area' || page === 'chat') && known ? known.id : currentArea
   const contextArea = session.areas.includes(requestedArea) ? requestedArea : session.area
   const inaccessible = (page === 'area' || page === 'chat') && sub && (!known || !session.areas.includes(known.id))
-  const adminTitles: Record<string, string> = { workers: 'Workers', audit: 'Auditoria', 'assistant-admin': 'Assistente e memória', 'agent-logs': 'Logs dos agentes', vinculos: 'Vínculos', outlook: 'Assistente de Outlook' }
+  const adminTitles: Record<string, string> = { workers: 'Workers', audit: 'Auditoria', 'assistant-admin': 'Assistente e memória', 'agent-logs': 'Logs dos agentes', vinculos: 'Vínculos', outlook: 'Assistente' }
   const title = page === 'area' && known ? known.name : adminTitles[page] ?? navigation.find((entry) => entry.id === page)?.label
   const activePage = page === 'workers' || page === 'agent-logs' ? 'hub' : page === 'assistant-admin' ? 'memory' : page
   const initials = (session.name || session.username).split(/[.\s]+/).slice(0, 2).map((part) => part.charAt(0)).join('').toUpperCase()
@@ -218,9 +218,8 @@ function Workspace({ session, signedOut }: { session: Session; signedOut: () => 
   if (inaccessible) content = <Denied />
   else if (page === 'area' && known) content = <Module area={known} tabId={tab} />
   else if (page === 'app' && sub) content = <GeneratedApp id={sub} />
-  else if (page === 'chat') content = <Chat key={contextArea + '/' + (tab ?? '')} initialConversation={tab} />
+  else if (page === 'chat' || page === 'outlook') content = <Chat key={contextArea + '/' + (tab ?? '')} initialConversation={tab} />
   else if (page === 'vinculos') content = <Connections result={sub} />
-  else if (page === 'outlook') content = <OutlookAssistant />
   else if (page === 'playbook') content = <Playbook key={contextArea} />
   else if (page === 'memory') content = <Memory key={sub ?? 'all'} selectedId={sub} />
   else if (page === 'audit') content = isAdmin(session.role) ? <Audit /> : <Denied />

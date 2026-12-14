@@ -36,7 +36,7 @@ Entre como `financeiro.keyuser` para consultar o espelho no chat. Comece com “
 
 O roteamento é por mensagem. Uma consulta direta usa `OPENAI_CHAT_MODEL` (Luna). Investigação de dados e planejamento de telas por um editor de área usam `OPENAI_CHAT_ANALYSIS_MODEL` (Sol). Os dois recebem o histórico e a memória já recuperados. No planejamento, o Sol combina com o editor os fluxos de uso, dados, filtros, respostas a erros e critérios observáveis de aceite. O rascunho é salvo a pedido do editor e só entra em Especificação após aprovação. As demais contas recebem uma negativa ao pedir criação ou alteração de painéis pelo chat.
 
-No menu da conta, **Vínculos** permite conectar o Outlook da sessão. A conversa de e-mail pode ser aberta pelo botão **Outlook** no chat. A caixa simulada funciona sem credenciais Microsoft e permite revisar e confirmar envios de teste. Consulte o [guia do Outlook](docs/outlook.md) para configurar o OAuth delegado do piloto.
+No menu da conta, **Vínculos** conecta o Outlook da sessão. No Assistente, pergunte “Pode checar meus últimos 5 e-mails?”. As ferramentas MCP de Outlook consultam a conta vinculada e exibem os resultados no chat, com prévia e confirmação para envios. A caixa simulada funciona sem credenciais Microsoft. Consulte o [guia do Outlook](docs/outlook.md) para configurar o OAuth delegado do piloto.
 
 `explore_erp_schema` consulta o catálogo autorizado, com descrições e colunas por dataset. `query_erp_mirror` envia uma consulta tipada ao executor do espelho, com agregações, filtros e filiais validados pelo servidor. As ferramentas básicas do MCP continuam disponíveis conforme o papel. [Tabelas, relacionamentos e roteiro de testes](docs/espelho-bi.md)
 
