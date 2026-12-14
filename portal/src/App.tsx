@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import {
   Bell, BookOpen, Brain, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Command,
-  ClipboardList, FolderOpen, GitPullRequest, House, LogOut, Menu, Search, Shield, Sparkles, X,
+  ClipboardList, FolderOpen, GitPullRequest, House, Link2, LogOut, Menu, Search, Shield, Sparkles, X,
 } from 'lucide-react'
 import { AgentLogs, AssistantAdmin } from './AgentOperations'
 import { ApiError, client, type Session } from './api'
@@ -9,6 +9,7 @@ import { areas, areaNames, samples, type Area } from './areas'
 import { Chat } from './Chat'
 import { Activity, Home, Technology } from './Home'
 import { Hub, TaskDetail, Workers } from './Hub'
+import { Connections, OutlookAssistant } from './Outlook'
 import { Audit, Files, Memory, Playbook } from './Resources'
 import { ArrowLink, Badge, DataTable, Empty, ErrorBox, Loading, PageHead, SectionHead } from './shared'
 import { GeneratedApp, usePublishedApps } from './modules/GeneratedApps'
@@ -171,7 +172,7 @@ function Workspace({ session, signedOut }: { session: Session; signedOut: () => 
   const requestedArea = (page === 'area' || page === 'chat') && known ? known.id : currentArea
   const contextArea = session.areas.includes(requestedArea) ? requestedArea : session.area
   const inaccessible = (page === 'area' || page === 'chat') && sub && (!known || !session.areas.includes(known.id))
-  const adminTitles: Record<string, string> = { workers: 'Workers', audit: 'Auditoria', 'assistant-admin': 'Assistente e memória', 'agent-logs': 'Logs dos agentes' }
+  const adminTitles: Record<string, string> = { workers: 'Workers', audit: 'Auditoria', 'assistant-admin': 'Assistente e memória', 'agent-logs': 'Logs dos agentes', vinculos: 'Vínculos', outlook: 'Assistente de Outlook' }
   const title = page === 'area' && known ? known.name : adminTitles[page] ?? navigation.find((entry) => entry.id === page)?.label
   const activePage = page === 'workers' || page === 'agent-logs' ? 'hub' : page === 'assistant-admin' ? 'memory' : page
   const initials = (session.name || session.username).split(/[.\s]+/).slice(0, 2).map((part) => part.charAt(0)).join('').toUpperCase()
@@ -218,6 +219,8 @@ function Workspace({ session, signedOut }: { session: Session; signedOut: () => 
   else if (page === 'area' && known) content = <Module area={known} tabId={tab} />
   else if (page === 'app' && sub) content = <GeneratedApp id={sub} />
   else if (page === 'chat') content = <Chat key={contextArea + '/' + (tab ?? '')} initialConversation={tab} />
+  else if (page === 'vinculos') content = <Connections result={sub} />
+  else if (page === 'outlook') content = <OutlookAssistant />
   else if (page === 'playbook') content = <Playbook key={contextArea} />
   else if (page === 'memory') content = <Memory key={sub ?? 'all'} selectedId={sub} />
   else if (page === 'audit') content = isAdmin(session.role) ? <Audit /> : <Denied />
@@ -279,6 +282,7 @@ function Workspace({ session, signedOut }: { session: Session; signedOut: () => 
       <div className="profile-info"><div className="profile-avatar">{initials || 'EA'}</div><div><strong>{session.name || session.username}</strong><p>{roleLabel} · {areaNames[session.area]}</p></div>
         <button className="icon-button" aria-label="Fechar menu da conta" onClick={() => setProfileOpen(false)}><ChevronUp size={17} /></button></div>
       <a href="#/memory"><Brain size={17} />Memória do assistente</a>
+      <a href="#/vinculos"><Link2 size={17} />Vínculos</a>
       <button type="button" onClick={() => void logout()}><LogOut size={17} />Sair da conta</button>
       {logoutError !== undefined && <ErrorBox error={logoutError} />}
     </section>}

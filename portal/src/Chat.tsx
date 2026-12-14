@@ -102,7 +102,7 @@ function Message({ message, action, execute = false, track = false }: { message:
         part.startsWith('**') && part.endsWith('**') ? <strong key={index}>{part.slice(2, -2)}</strong> : part,
       )}</div>}
       {message.source && <Badge>{{ openai: 'OpenAI', catalog: 'Catálogo do sandbox', hub: 'Development Hub' }[message.source]}</Badge>}
-      {message.model && <Badge>{message.analysis ? 'Análise · ' + message.model : message.model}</Badge>}
+      {message.model && <Badge>{message.planning ? 'Planejamento · ' + message.model : message.analysis ? 'Análise · ' + message.model : message.model}</Badge>}
       {message.tool && <ToolCard tool={message.tool} />}
       {message.query_sources && message.query_sources.length > 0 && <details className="detail-block">
         <summary>Consultas ao espelho ({message.query_sources.length})</summary>
@@ -318,6 +318,7 @@ export function Chat({ embedded = false, onClose, initialConversation = '' }: { 
         <button className="button compact" disabled={busy || paging || projectBusy} onClick={() => select('new')}><Plus size={16} />Nova conversa</button>
         <button className="button compact" aria-pressed={temporary} disabled={busy || paging || projectBusy}
           onClick={() => { select('new', !temporary); setProjectForm(false) }}>Chat temporário</button>
+        <a href="#/outlook" className="button compact">Outlook</a>
         <span className="spacer" /><Badge tone={session.mode.llm === 'mock' ? 'amber' : 'green'}>{session.mode.llm === 'mock' ? 'LLM mock' : 'LLM ativo'}</Badge>
       </div>
       <div className="chat-grid">

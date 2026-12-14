@@ -10,6 +10,7 @@ mod knowledge;
 mod llm;
 mod memory_context;
 mod mirror;
+mod outlook;
 
 use axum::{
     Json, Router,
@@ -46,6 +47,7 @@ fn config(key: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.into())
 }
 
+#[derive(Debug)]
 struct ApiError(StatusCode, &'static str);
 
 type ApiResult<T> = Result<T, ApiError>;
@@ -84,6 +86,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(config("RUST_LOG", "info"))
         .init();
     let process = env::args().nth(1).unwrap_or_else(|| "serve".into());
+    if process == "outlook-check" {
+        outlook::check_configuration()?;
+        return Ok(());
+    }
     if matches!(
         process.as_str(),
         "verify-extensions" | "verify-extensions-data"
@@ -181,6 +187,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .merge(knowledge::routes())
                 .merge(files::routes())
                 .merge(generated::routes())
+                .merge(outlook::routes())
                 .merge(hub::routes())
                 .layer(axum::Extension(app.db.clone()))
                 .route_layer(middleware::from_fn_with_state(app.clone(), auth::require));

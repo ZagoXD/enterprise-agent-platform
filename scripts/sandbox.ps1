@@ -1,9 +1,10 @@
 ﻿#Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('setup','up','down','seed','test','preflight','demo','reset-demo')][string]$Command,
+    [ValidateSet('setup','up','down','seed','test','preflight','outlook','demo','reset-demo')][string]$Command,
     [switch]$ConfirmReset,
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    [guid]$OutlookClientId = [guid]::Empty
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -78,6 +79,35 @@ try {
             if ($environment['GITHUB_MODE'] -eq 'real') {
                 Invoke-Compose exec -T -e PREFLIGHT_ROLE=github gateway enterprise-portal preflight
             }
+        }
+        outlook {
+            if ($OutlookClientId -eq [guid]::Empty) {
+                Invoke-Compose exec -T portal enterprise-portal outlook-check
+                break
+            }
+            Invoke-Compose run --rm --no-deps -T -e 'OUTLOOK_MODE=real' -e "OUTLOOK_CLIENT_ID=$OutlookClientId" portal outlook-check
+            $envPath = Join-Path $root '.env'
+            $original = [IO.File]::ReadAllText($envPath)
+            $updated = $original
+            foreach ($setting in 'OUTLOOK_MODE=real', "OUTLOOK_CLIENT_ID=$OutlookClientId") {
+                $name = $setting.Split('=')[0]
+                $pattern = "(?m)^${name}=[^\r\n]*"
+                if ($updated -match $pattern) {
+                    $updated = [regex]::Replace($updated, $pattern, $setting)
+                } else {
+                    $updated = $updated.TrimEnd([char]13, [char]10) + [Environment]::NewLine + $setting + [Environment]::NewLine
+                }
+            }
+            [IO.File]::WriteAllText($envPath, $updated)
+            try {
+                Invoke-Compose up -d --no-deps --no-build --wait --wait-timeout 60 portal
+                Invoke-Compose exec -T portal enterprise-portal outlook-check
+            } catch {
+                [IO.File]::WriteAllText($envPath, $original)
+                Invoke-Compose up -d --no-deps --no-build --wait --wait-timeout 60 portal
+                throw
+            }
+            Write-Output "Abra http://localhost:$port/#/vinculos para autorizar sua conta no Outlook."
         }
         demo {
             Write-Output "Abra http://localhost:$port e entre como comercial.keyuser, senha SandboxDemo!2026."

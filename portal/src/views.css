@@ -231,3 +231,13 @@
 .chat-project-name { display: block; color: #606d83; }
 .memory-switch { width: fit-content; }
 .selected-memory { outline: 2px solid #5376c3; outline-offset: 2px; }
+.outlook-workspace { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(300px, 1.35fr); gap: 14px; align-items: start; }
+.outlook-inbox, .outlook-chat { min-width: 0; }
+.outlook-messages { display: grid; gap: 8px; margin-top: 12px; }
+.outlook-message { display: grid; gap: 4px; text-align: left; width: 100%; min-width: 0; padding: 10px 12px; color: inherit; border: 1px solid #e5e8f1; border-radius: 8px; background: white; cursor: pointer; }
+.outlook-message[aria-pressed="true"] { border-color: #806ac8; background: #f5f1ff; }
+.outlook-message small { color: #5c6882; overflow-wrap: anywhere; }
+.outlook-message span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.outlook-chat p, .outlook-chat dd { overflow-wrap: anywhere; white-space: pre-wrap; }
+.outlook-chat textarea { display: block; width: 100%; }
+@media (max-width: 790px) { .outlook-workspace { grid-template-columns: minmax(0, 1fr); } }

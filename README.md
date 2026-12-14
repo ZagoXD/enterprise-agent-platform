@@ -34,7 +34,9 @@ Com OpenAI em modo real, discuta os requisitos no chat da área e peça “Pode 
 
 Entre como `financeiro.keyuser` para consultar o espelho no chat. Comece com “Quantas notas fiscais válidas foram emitidas hoje na filial 01?”. Em seguida, pergunte “Como faturamento, contas a receber e entradas de caixa se relacionam nessa filial? Compare os últimos 30 dias e explique a diferença entre emissão, vencimento e baixa”. O chat indica o modelo e as fontes das consultas.
 
-O roteamento é por mensagem. Uma consulta direta usa `OPENAI_CHAT_MODEL` (Luna). Perguntas com sinais de investigação, cruzamento ou explicação de relações, inclusive “E por quê?”, usam `OPENAI_CHAT_ANALYSIS_MODEL` (Sol). Os dois recebem o histórico e a memória já recuperados. Sol pode consultar várias fontes no mesmo turno, com limites de tempo, chamadas e volume. Os comandos do Development Hub continuam passando pelo fluxo próprio de tarefas.
+O roteamento é por mensagem. Uma consulta direta usa `OPENAI_CHAT_MODEL` (Luna). Investigação de dados e planejamento de telas por um editor de área usam `OPENAI_CHAT_ANALYSIS_MODEL` (Sol). Os dois recebem o histórico e a memória já recuperados. No planejamento, o Sol combina com o editor os fluxos de uso, dados, filtros, respostas a erros e critérios observáveis de aceite. O rascunho é salvo a pedido do editor e só entra em Especificação após aprovação. As demais contas recebem uma negativa ao pedir criação ou alteração de painéis pelo chat.
+
+No menu da conta, **Vínculos** permite conectar o Outlook da sessão. A conversa de e-mail pode ser aberta pelo botão **Outlook** no chat. A caixa simulada funciona sem credenciais Microsoft e permite revisar e confirmar envios de teste. Consulte o [guia do Outlook](docs/outlook.md) para configurar o OAuth delegado do piloto.
 
 `explore_erp_schema` consulta o catálogo autorizado, com descrições e colunas por dataset. `query_erp_mirror` envia uma consulta tipada ao executor do espelho, com agregações, filtros e filiais validados pelo servidor. As ferramentas básicas do MCP continuam disponíveis conforme o papel. [Tabelas, relacionamentos e roteiro de testes](docs/espelho-bi.md)
 

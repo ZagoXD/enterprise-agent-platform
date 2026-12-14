@@ -207,8 +207,13 @@ async fn reply(
 ) -> ApiResult<Value> {
     let area = input.area.as_str();
     let text = input.text.trim();
+    let words = text.to_lowercase();
+    let normalized = words.trim_end_matches(['.', '!', ' ']);
+    let blocked_development = !can_plan_development(user) && requests_development(normalized);
     if input.temporary {
-        let mut data = if app.llm_mode == "real" {
+        let mut data = if blocked_development {
+            json!({"text":DEVELOPMENT_DENIED})
+        } else if app.llm_mode == "real" {
             let mut remaining = memory_context::RECENT_BYTES;
             let mut context = Vec::new();
             for message in input.temporary_history.into_iter().rev() {
@@ -273,14 +278,14 @@ async fn reply(
         .await?;
         id
     };
-    let words = text.to_lowercase();
-    let normalized = words.trim_end_matches(['.', '!', ' ']);
     let mut metadata = json!({});
     let answer;
     let mut next_draft = None;
     let mut review_spec = None;
     let mut reopen_discussion = false;
-    if let Some((reference, reason)) = fix_request(text) {
+    if blocked_development {
+        answer = DEVELOPMENT_DENIED.into();
+    } else if let Some((reference, reason)) = fix_request(text) {
         let last_task: Option<String> = if reference.is_none() && reason.is_some() {
             last_task_code(&app.db, id).await?
         } else {
@@ -325,9 +330,6 @@ async fn reply(
             answer = "Qual é o código da tarefa no Development Hub? Por exemplo, REV-24.".into();
         }
     } else if confirms_proposal(normalized) {
-        if user.role == "employee" {
-            return Err(forbidden());
-        }
         if let Some(draft) = conversation(app, user, area, id).await? {
             let draft_id = serde_json::from_value(draft["id"].clone())
                 .map_err(|_| bad("Rascunho inválido."))?;
@@ -390,9 +392,7 @@ async fn reply(
                     .into();
         }
     } else if catalog_draft_requested(&app.llm_mode, normalized) {
-        if user.role == "employee" {
-            answer = "Um keyuser da área pode enviar a proposta. Posso ajudar a definir os requisitos aqui.".into();
-        } else if let Some((title, description, kind)) = recipe(area, normalized) {
+        if let Some((title, description, kind)) = recipe(area, normalized) {
             let draft = hub::create_draft(&app.db, &user.actor(area), title, description, kind)
                 .await
                 .map_err(|_| {
@@ -437,17 +437,13 @@ async fn reply(
         }
         metadata["source"] = json!("openai");
         metadata["context_sources"] = data["context_sources"].clone();
-        for field in ["model", "analysis", "query_sources"] {
+        for field in ["model", "analysis", "planning", "query_sources"] {
             if let Some(value) = data.get(field) {
                 metadata[field] = value.clone();
             }
         }
         answer = if review_spec.is_some() {
-            if user.role == "employee" {
-                "Preparei a proposta para revisão. Um keyuser da área pode registrá-la no Development Hub.".into()
-            } else {
-                "Salvei o rascunho no Development Hub para revisão. Você pode pedir ajustes aqui no chat.".into()
-            }
+            "Salvei o rascunho no Development Hub para revisão. Você pode pedir ajustes aqui no chat.".into()
         } else {
             data["text"]
                 .as_str()
@@ -517,15 +513,10 @@ async fn reply(
     let mut tx = app.db.begin().await?;
     if let Some(spec) = review_spec {
         let actor = user.actor(area);
-        let draft = if actor.can_write || actor.is_admin {
-            let draft = hub::create_review_draft(&mut tx, &actor, &spec)
-                .await
-                .map_err(|error| ApiError(error.0, error.1))?;
-            next_draft = Some(draft.clone());
-            draft
-        } else {
-            json!({"title":spec["title"],"spec":spec})
-        };
+        let draft = hub::create_review_draft(&mut tx, &actor, &spec)
+            .await
+            .map_err(|error| ApiError(error.0, error.1))?;
+        next_draft = Some(draft.clone());
         metadata["draft"] = draft;
     }
     let stored = stored_metadata(&metadata);
@@ -558,6 +549,15 @@ fn stored_metadata(metadata: &Value) -> Value {
 }
 
 const REQUEST_CATALOG_DRAFT: &str = "gerar rascunho do catálogo";
+const DEVELOPMENT_DENIED: &str = "Você não tem permissão para criar ou alterar painéis e telas pelo chat. Um editor de área pode fazer esse pedido.";
+
+pub(crate) fn can_plan_development(user: &User) -> bool {
+    user.role == "keyuser"
+}
+
+fn requests_development(words: &str) -> bool {
+    development_intent(words) || requests_draft(words) || confirms_proposal(words)
+}
 
 async fn last_task_code(
     pool: &sqlx::PgPool,
@@ -672,10 +672,26 @@ fn catalog_draft_requested(mode: &str, words: &str) -> bool {
     mode == "mock" && (words == REQUEST_CATALOG_DRAFT || development_intent(words))
 }
 
-fn development_intent(words: &str) -> bool {
+pub(crate) fn development_intent(words: &str) -> bool {
+    static REQUEST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\b(?:cri(?:ar|e|amos|ação)|mont(?:ar|e|aria)|desenvolv\w*|implement\w*|planej\w*|adicion\w*|alter\w*|modific\w*|ajust\w*|inclu\w*|constru\w*|nov[oa]s?|quer(?:o|ia)|gostaria|precis(?:o|amos))\b",
+        )
+        .unwrap()
+    });
     [
         "dashboard",
+        "dashboards",
         "painel",
+        "painéis",
+        "tela",
+        "telas",
+        "aba",
+        "abas",
+        "formulário",
+        "formulários",
+        "formulario",
+        "formularios",
         "excel",
         "pizza",
         "rosca",
@@ -683,24 +699,24 @@ fn development_intent(words: &str) -> bool {
         "grafico de barras",
     ]
     .iter()
-    .any(|word| words.contains(word))
-        && [
-            "quer",
-            "gostaria",
-            "crie",
-            "criar",
-            "preciso",
-            "adicionar",
-            "implement",
-            "export",
-            "mont",
-            "pode",
-            "ajust",
-            "inclu",
-            "e se",
+    .any(|word| {
+        if word.contains(' ') {
+            words.contains(word)
+        } else {
+            words
+                .split(|c: char| !c.is_alphabetic())
+                .any(|part| part == *word)
+        }
+    }) && REQUEST.is_match(words)
+        && ![
+            "quero consultar",
+            "gostaria de consultar",
+            "quero abrir",
+            "quero ver",
+            "preciso consultar",
         ]
         .iter()
-        .any(|word| words.contains(word))
+        .any(|prefix| words.starts_with(prefix) && !words.contains("nov"))
 }
 
 fn recipe(area: &str, words: &str) -> Option<(&'static str, &'static str, &'static str)> {
@@ -972,6 +988,26 @@ mod proposal_tests {
         assert!(requests_draft(
             "Você pode montar um rascunho sobre o que conversamos?"
         ));
+    }
+
+    #[test]
+    fn development_requests_include_new_screens_and_preserve_existing_dashboard_queries() {
+        for text in [
+            "quero criar uma tela para contas a receber",
+            "preciso montar um painel",
+            "pode adicionar um gráfico de barras ao dashboard?",
+            "pode gerar o rascunho para eu revisar?",
+            "aprovar e executar",
+        ] {
+            assert!(requests_development(text), "{text}");
+        }
+        for text in [
+            "pode me ajudar a consultar os dados no painel?",
+            "quero consultar as notas no painel existente",
+            "onde fica a aba de vendas?",
+        ] {
+            assert!(!requests_development(text), "{text}");
+        }
     }
 
     #[test]

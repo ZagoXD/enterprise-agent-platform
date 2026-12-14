@@ -39,6 +39,7 @@ export type ChatResult = {
   tool?: ToolResult | null
   model?: string
   analysis?: boolean
+  planning?: boolean
   query_sources?: QuerySource[]
   context_sources?: ContextSource[] | null
   memory_candidate?: { id: string; body: string; status: string } | null
