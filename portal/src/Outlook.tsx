@@ -1,4 +1,4 @@
-import { useCallback, useState, type FormEvent } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { ArrowRight, Link2, Mail, Send, Unlink } from 'lucide-react'
 import type { OutlookAction, OutlookDraft, OutlookTurn } from './chatProtocol'
 import { dateTime } from './model'
@@ -59,78 +59,49 @@ export function Connections({ result }: { result?: string }) {
   </>
 }
 
-function Preview({ draft }: { draft: OutlookDraft }) {
+function Preview({ draft, superseded, waiting }: { draft: OutlookDraft; superseded: boolean; waiting: boolean }) {
   const { api } = useWorkspace()
-  const [body, setBody] = useState(draft.body)
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
-  async function complete(send: boolean) {
-    if (busy || status) return
+  const submitting = useRef(false)
+  async function complete() {
+    if (submitting.current || status || superseded || waiting) return
+    submitting.current = true
     setBusy(true)
     setError(undefined)
-    const endpoint = '/outlook/drafts/' + draft.id
     try {
-      if (send) {
-        const outcome = await api.json<{ mode: string }>(endpoint + '/send', 'POST', { body })
-        setStatus(outcome.mode === 'mock' ? 'Envio simulado registrado em Itens enviados.' : 'A Microsoft aceitou a mensagem para envio.')
-      } else {
-        await api.json(endpoint, 'DELETE')
-        setStatus('Prévia descartada.')
-      }
+      const outcome = await api.json<{ mode: string }>('/outlook/drafts/' + draft.id + '/send', 'POST', {})
+      setStatus(outcome.mode === 'mock' ? 'Envio simulado registrado em Itens enviados.' : 'A Microsoft aceitou a mensagem para envio.')
     } catch (caught) { setError(caught) }
-    finally { setBusy(false) }
+    finally { submitting.current = false; setBusy(false) }
   }
   return status ? <Success>{status}</Success> :
     <div className="stacked-form confirm-form">
-      <SectionHead title="Prévia do e-mail" />
+      <SectionHead title={superseded ? 'Prévia substituída' : 'Prévia do e-mail'} />
       <dl className="facts"><div><dt>De</dt><dd>{draft.from}</dd></div><div><dt>Para</dt><dd>{draft.to.join(', ')}</dd></div>
         <div><dt>Assunto</dt><dd>{draft.subject}</dd></div></dl>
-      <label>Mensagem para revisar<textarea value={body} maxLength={5000} rows={5}
-        onChange={(event) => setBody(event.target.value)} /></label>
+      <p className="outlook-mail-body">{draft.body}</p>
       {error !== undefined && <ErrorBox error={error} />}
-      <div className="inline-actions">
-        <button type="button" className="button primary" disabled={busy || !body.trim()} onClick={() => void complete(true)}><Send size={16} />Confirmar envio</button>
-        <button type="button" className="button" disabled={busy} onClick={() => void complete(false)}>Descartar prévia</button>
-      </div>
+      {!superseded && <button type="button" className="button primary" disabled={busy || waiting} onClick={() => void complete()}><Send size={16} />Confirmar envio</button>}
     </div>
 }
 
-export function OutlookCard({ result, ask, busy }: { result: OutlookTurn; ask?: (text: string, action: OutlookAction) => void; busy: boolean }) {
-  const reply = result.detail && !result.sent ? result.messages?.[0] : undefined
-  function prepare(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const fields = new FormData(event.currentTarget)
-    const body = String(fields.get('body') ?? '').trim()
-    if (!body || busy) return
-    ask?.(body, reply ? { kind: 'prepare', message_id: reply.id } : {
-      kind: 'prepare', to: String(fields.get('to')), subject: String(fields.get('subject')),
-    })
-  }
+export function OutlookCard({ result, ask, busy, superseded }: { result: OutlookTurn; ask?: (text: string, action: OutlookAction) => void; busy: boolean; superseded: boolean }) {
+  if (!result.messages && !result.draft && !result.link_required) return null
   return <section className="tool-card outlook-card" aria-label="Resultado do Outlook">
     <div className="tool-head"><Mail size={16} /><strong>Outlook</strong><Badge tone="purple">MCP</Badge></div>
     {result.link_required && <a className="button compact" href="#/vinculos">Abrir Vínculos</a>}
     {result.messages && <ol className="outlook-messages" aria-label="Mensagens do Outlook">
       {result.messages.map((mail) => <li key={mail.id} className="outlook-message">
         <strong>{mail.subject || 'Sem assunto'}</strong>
-        <small>{mail.from}{mail.received_at && ' · ' + dateTime(mail.received_at)}</small>
+        <small>{mail.sender_name && mail.sender_name !== mail.from && mail.sender_name + ' · '}{mail.from}{mail.received_at && ' · ' + dateTime(mail.received_at)}</small>
         {result.detail
           ? <p className="outlook-mail-body">{mail.body}</p>
           : <button className="button compact" type="button" disabled={!ask || busy}
             onClick={() => ask?.('Ler e-mail selecionado', { kind: 'read', message_id: mail.id })}>Ler e-mail</button>}
       </li>)}
     </ol>}
-    {(result.compose || reply) && <form className="stacked-form" onSubmit={prepare}>
-      {result.compose && <>
-        <label>Destinatário<input name="to" type="email" required /></label>
-        <label>Assunto<input name="subject" maxLength={180} required /></label>
-      </>}
-      <label>{reply ? 'Instrução para a resposta' : 'Mensagem'}
-        <textarea name="body" rows={3} maxLength={2500} required
-          placeholder={reply ? 'Ex. Responda com: Recebi, obrigada.' : undefined} />
-      </label>
-      <button type="submit" className="button primary" disabled={!ask || busy}>{reply ? 'Preparar resposta' : 'Revisar e-mail'}</button>
-    </form>}
-    {result.draft && <Preview draft={result.draft} />}
+    {result.draft && <Preview draft={result.draft} superseded={superseded} waiting={busy} />}
   </section>
 }

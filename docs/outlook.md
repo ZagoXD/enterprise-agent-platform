@@ -1,6 +1,6 @@
 # Vínculo do Outlook
 
-No sandbox, abra **Vínculos** no menu da conta. Depois de conectar, use o **Assistente** geral. Por exemplo, pergunte “Pode checar meus últimos 5 e-mails?”, “Resuma os e-mails não lidos” ou “Quero escrever um e-mail no Outlook”. Também é possível abrir uma mensagem e preparar uma resposta. A prévia mostra remetente, destinatários, assunto e texto editável. O envio depende do botão **Confirmar envio**. O modo `mock` oferece uma caixa de entrada fictícia e guarda os envios de teste no banco do portal.
+No sandbox, abra **Vínculos** no menu da conta. Depois de conectar, use o **Assistente** geral. Por exemplo, pergunte “Pode checar meus últimos 5 e-mails?” e depois “Responda ao primeiro com ‘Recebido’”. Você também pode identificar a mensagem pelo título ou remetente. Para escrever um e-mail novo, diga no chat para quem é e o que quer dizer. O Assistente pergunta pelas informações que faltarem. A prévia mostra remetente, destinatários, assunto e texto. Peça ajustes no chat e confirme o envio pelo botão **Confirmar envio** da prévia atual. O modo `mock` oferece uma caixa de entrada fictícia e guarda os envios de teste no banco do portal.
 
 ## Piloto com conta pessoal
 
@@ -29,7 +29,7 @@ Em [Vínculos](http://localhost:8080/#/vinculos), clique em **Vincular Outlook**
 
 O sandbox usa login local e um endereço autorizado para o piloto. Na Okubo, use o tenant corporativo como autoridade e associe a identidade delegada do Graph à identidade Entra do usuário autenticado pelo portal. Para a implantação web, registre o callback HTTPS na plataforma **Web** e forneça a credencial do app pelo gerenciador de segredos. Preserve a confirmação de cada envio e o vínculo por sessão.
 
-O servidor usa Authorization Code com PKCE e criptografa as credenciais armazenadas no banco do portal. A vinculação fica associada à sessão e é removida ao sair ou desvincular. O Assistente e o endpoint autenticado `/api/outlook/mcp` usam o mesmo executor de ferramentas. O MCP lista, lê e prepara prévias com a autorização da sessão do portal. A confirmação de envio usa a rota autenticada do cartão no chat. Pedidos e respostas do Outlook aparecem na conversa ativa e não entram no histórico persistido ou na memória. Ao pedir resumo ou ajuda para escrever uma resposta, o modelo OpenAI recebe os trechos de mensagens relevantes àquele pedido.
+O servidor usa Authorization Code com PKCE e criptografa as credenciais armazenadas no banco do portal. A vinculação fica associada à sessão e é removida ao sair ou desvincular. O Assistente e o endpoint autenticado `/api/outlook/mcp` usam o mesmo executor de ferramentas para listar, buscar, ler, preparar e revisar. A lista visível serve de referência para pedidos como “o terceiro”. Se o assunto ou remetente não estiver nela, o Assistente pode buscar na caixa de entrada. Prévia e confirmação ficam ligadas à sessão. Uma revisão substitui a prévia anterior, e o envio usa o corpo da prévia confirmada. Pedidos e respostas do Outlook não entram no histórico persistido ou na memória. Ao pedir resumo ou ajuda para escrever uma resposta, o modelo OpenAI recebe os trechos necessários ao pedido. [Busca de mensagens no Microsoft Graph](https://learn.microsoft.com/en-us/graph/search-query-parameter#use-search-on-message-collections)
 
 ## Validação no sandbox
 

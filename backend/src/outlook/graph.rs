@@ -360,6 +360,11 @@ fn message(value: &Value) -> Option<Message> {
         id: value["id"].as_str()?.into(),
         subject: text("subject"),
         from,
+        sender_name: memory_context::clipped(
+            value["from"]["emailAddress"]["name"].as_str().unwrap_or(""),
+            240,
+        )
+        .into(),
         recipients,
         reply_to,
         received_at: text("receivedDateTime"),
@@ -407,6 +412,26 @@ pub(super) async fn read(app: &App, link: &Link, id: &str) -> ApiResult<Message>
     url.query_pairs_mut()
         .append_pair("$select", &format!("{FIELDS},body"));
     message(&graph_get(app, url, &access(app, link).await?).await?).ok_or_else(unavailable)
+}
+
+pub(super) async fn search(
+    app: &App,
+    link: &Link,
+    field: &str,
+    query: &str,
+) -> ApiResult<Vec<Message>> {
+    let mut url = graph_url(&["me", "mailFolders", "inbox", "messages"])?;
+    url.query_pairs_mut()
+        .append_pair("$top", "20")
+        .append_pair("$select", FIELDS)
+        .append_pair("$search", &format!("\"{field}:{query}\""));
+    let result = graph_get(app, url, &access(app, link).await?).await?;
+    Ok(result["value"]
+        .as_array()
+        .ok_or_else(unavailable)?
+        .iter()
+        .filter_map(message)
+        .collect())
 }
 
 pub(super) async fn send(app: &App, token: &str, draft: &SendDraft, body: &str) -> ApiResult<()> {

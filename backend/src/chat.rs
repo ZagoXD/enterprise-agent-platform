@@ -6,7 +6,7 @@ use crate::{
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{Event, Sse},
@@ -122,6 +122,7 @@ struct ChatInput {
     proposal_revision: Option<i32>,
     project_id: Option<Uuid>,
     outlook: Option<outlook::ChatAction>,
+    outlook_reference: Option<outlook::ChatReference>,
     #[serde(default)]
     temporary: bool,
     #[serde(default)]
@@ -193,9 +194,14 @@ async fn chat(
                 Err(error) => yield Ok(Event::default().event("error").data(json!({"status":error.0.as_u16(),"message":error.1}).to_string())),
             }
         };
-        return Ok(Sse::new(stream)
+        let mut response = Sse::new(stream)
             .keep_alive(axum::response::sse::KeepAlive::default())
-            .into_response());
+            .into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        return Ok(response);
     }
     Ok(Json(reply(&app, &session, input, None).await?).into_response())
 }
@@ -212,7 +218,7 @@ async fn reply(
     let words = text.to_lowercase();
     let normalized = words.trim_end_matches(['.', '!', ' ']);
     let blocked_development = !can_plan_development(user) && requests_development(normalized);
-    if input.outlook.is_some() || outlook::matches_chat(text) {
+    if input.outlook.is_some() || outlook::matches_chat(text, input.outlook_reference.as_ref()) {
         if let Some(id) = input.conversation_id {
             conversation(app, user, area, id).await?;
         }
@@ -222,6 +228,7 @@ async fn reply(
             area,
             text,
             input.outlook,
+            input.outlook_reference,
             input.conversation_id,
         )
         .await;

@@ -29,15 +29,13 @@ export type QuerySource = {
   truncated?: boolean | null
 }
 export type ContextSource = { kind: 'chat' | 'project_chat' | 'memory' | 'playbook'; id: string; title: string; area: string }
-export type OutlookAction =
-  | { kind: 'read'; message_id: string }
-  | { kind: 'prepare'; message_id: string }
-  | { kind: 'prepare'; to: string; subject: string }
-export type OutlookDraft = { id: string; from: string; to: string[]; subject: string; body: string }
+export type OutlookAction = { kind: 'read'; message_id: string }
+export type OutlookDraft = { id: string; from: string; to: string[]; subject: string; body: string; replaces?: string | null }
+export type OutlookMessage = { id: string; subject: string; from: string; sender_name: string; received_at: string; body: string }
 export type OutlookTurn = {
-  messages?: Array<{ id: string; subject: string; from: string; received_at: string; body: string }>
+  messages?: OutlookMessage[]
   draft?: OutlookDraft
-  compose?: boolean
+  pending?: Record<string, unknown>
   detail?: boolean
   sent?: boolean
   link_required?: boolean

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import type { ChatResult } from '../../src/chatProtocol'
 
 async function signIn(page: Page, username: string) {
   await page.goto('/')
@@ -36,28 +37,36 @@ test('consulta por MCP e confirma uma resposta no assistente geral', async ({ pa
     await page.getByRole('textbox', { name: 'Mensagem para o assistente', exact: true }).fill(prompt)
     await page.getByRole('button', { name: 'Enviar mensagem', exact: true }).click()
   }
+  const turn = async (prompt: string): Promise<ChatResult> => {
+    const pending = page.waitForResponse((response) => response.url().endsWith('/api/chat') &&
+      response.request().postDataJSON()?.text === prompt)
+    await submit(prompt)
+    const frames = new TextDecoder().decode(await (await pending).body()).split(/\r?\n\r?\n/)
+    const result = frames.find((frame) => frame.startsWith('event: result'))
+    return JSON.parse(result!.split('\n').find((line) => line.startsWith('data: '))!.slice(6))
+  }
   const catalog = await page.request.post('/api/outlook/mcp', { headers, data: {
     jsonrpc: '2.0', id: 1, method: 'tools/list',
   } })
   expect((await catalog.json()).result.tools.map((tool: { name: string }) => tool.name))
     .toContain('list_outlook_messages')
-  await submit('Pode checar meus ultimos 5 emails?')
+  await turn('Pode resumir meus ultimos 3 emails?')
   const mail = page.getByRole('listitem').filter({ hasText: 'Prazo da planilha' })
   await expect(mail).toBeVisible()
   await expect(page.getByText('Consulta ao ERP')).toHaveCount(0)
-  await mail.getByRole('button', { name: 'Ler e-mail' }).click()
-  await expect(page.getByText('Olá! Você consegue encaminhar a planilha até amanhã?')).toBeVisible()
   const text = 'Confirmo o envio amanhã. Teste ' + Date.now()
-  await page.getByLabel('Instrução para a resposta').fill('Responda com: ' + text)
-  const prepared = page.waitForResponse((response) => response.url().endsWith('/api/chat') &&
-    response.request().postDataJSON()?.outlook?.kind === 'prepare')
-  await page.getByRole('button', { name: 'Preparar resposta' }).click()
-  const frames = (await (await prepared).text()).split(/\r?\n\r?\n/)
-  const result = frames.find((frame) => frame.startsWith('event: result'))
-  const { outlook: { draft } } = JSON.parse(result!.split('\n').find((line) => line.startsWith('data: '))!.slice(6))
-  await expect(page.getByRole('region', { name: 'Resultado do Outlook' }).getByText('ana@cliente.exemplo.test', { exact: true })).toBeVisible()
-  await expect(page.getByLabel('Mensagem para revisar')).toHaveValue(text)
-  const destination = '/api/outlook/drafts/' + draft.id + '/send'
+  const first = (await turn('Pode responder esse primeiro email com um simples "Recebido"?')).outlook?.draft
+  expect(first).toMatchObject({ to: ['ana@cliente.exemplo.test'], subject: 'Re: Prazo da planilha', body: 'Recebido' })
+  await expect(page.getByRole('button', { name: 'Confirmar envio' })).toHaveCount(1)
+  await expect(page.getByLabel('Destinatário')).toHaveCount(0)
+  const draft = (await turn('Troque o texto para "' + text + '"')).outlook?.draft
+  expect(draft).toMatchObject({ to: first?.to, subject: first?.subject, body: text, replaces: first?.id })
+  await expect(page.getByRole('region', { name: 'Resultado do Outlook' }).getByText(text, { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Confirmar envio' })).toHaveCount(1)
+  await expect(page.getByRole('heading', { name: 'Prévia substituída' })).toBeVisible()
+  const stale = await page.request.post('/api/outlook/drafts/' + first?.id + '/send', { headers, data: {} })
+  expect(stale.status()).toBe(409)
+  const destination = '/api/outlook/drafts/' + draft?.id + '/send'
   const other = await browser.newPage({ baseURL: new URL(page.url()).origin })
   try {
     const otherCsrf = await signIn(other, 'compras.keyuser')
@@ -74,6 +83,12 @@ test('consulta por MCP e confirma uma resposta no assistente geral', async ({ pa
   expect(duplicate.status()).toBe(409)
   await submit('Liste os últimos e-mails enviados no Outlook')
   await expect(page.getByRole('listitem').filter({ hasText: 'Re: Prazo da planilha' })).not.toHaveCount(0)
+  await page.getByRole('button', { name: 'Nova conversa', exact: true }).click()
+  const sender = (await turn('Responda o e-mail do Pedro com "Obrigado".')).outlook?.draft
+  expect(sender).toMatchObject({ to: ['pedro@cliente.exemplo.test'], subject: 'Re: Confirmação de pedido', body: 'Obrigado' })
+  await page.getByRole('button', { name: 'Nova conversa', exact: true }).click()
+  const subject = (await turn('Responda ao e-mail "Prazo da planilha" com "Confirmado".')).outlook?.draft
+  expect(subject).toMatchObject({ to: ['ana@cliente.exemplo.test'], subject: 'Re: Prazo da planilha', body: 'Confirmado' })
   const history = await (await page.request.get('/api/chat?area=financeiro')).json()
   expect(JSON.stringify(history)).not.toContain(text)
   await page.getByRole('link', { name: 'Vínculos', exact: true }).click()

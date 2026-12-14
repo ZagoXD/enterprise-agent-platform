@@ -94,9 +94,9 @@ function contextHref(source: ContextSource) {
   return '#/chat/' + source.area + '/' + source.id
 }
 
-function Message({ message, action, askOutlook, busy = false, execute = false, track = false }: {
+function Message({ message, action, askOutlook, supersededOutlook = false, busy = false, execute = false, track = false }: {
   message: ChatMessage; action?: () => void; askOutlook?: (text: string, action: OutlookAction) => void;
-  busy?: boolean; execute?: boolean; track?: boolean;
+  supersededOutlook?: boolean; busy?: boolean; execute?: boolean; track?: boolean;
 }) {
   const own = message.role === 'user'
   return <div className={'message' + (own ? ' user-message' : '')}>
@@ -108,7 +108,7 @@ function Message({ message, action, askOutlook, busy = false, execute = false, t
       {message.source && message.source !== 'outlook' && <Badge>{{ openai: 'OpenAI', catalog: 'Catálogo do sandbox', hub: 'Development Hub' }[message.source]}</Badge>}
       {message.model && <Badge>{message.planning ? 'Planejamento · ' + message.model : message.analysis ? 'Análise · ' + message.model : message.model}</Badge>}
       {message.tool && <ToolCard tool={message.tool} />}
-      {message.outlook && <OutlookCard result={message.outlook} ask={askOutlook} busy={busy} />}
+      {message.outlook && <OutlookCard result={message.outlook} ask={askOutlook} busy={busy} superseded={supersededOutlook} />}
       {message.query_sources && message.query_sources.length > 0 && <details className="detail-block">
         <summary>Consultas ao espelho ({message.query_sources.length})</summary>
         <ul>{message.query_sources.map(({ source, filters, as_of, truncated }, index) => {
@@ -166,6 +166,7 @@ export function Chat({ embedded = false, onClose, initialConversation = '' }: { 
   const projects = useQuery(loadProjects)
   const recent = local ?? (conversation === 'new' ? [] : history.data?.messages ?? [])
   const messages = [...older, ...recent]
+  const supersededOutlook = new Set(recent.map((message) => message.outlook?.draft?.replaces).filter(Boolean))
   const activeConversation = temporary || conversation === 'new' ? undefined : conversation || history.data?.conversation_id
   const activeProject = activeConversation && history.data?.conversation_id === activeConversation ? history.data.project_id ?? '' : projectId
   const summary = activeConversation && history.data?.conversation_id === activeConversation ? history.data.checkpoint?.summary : undefined
@@ -254,6 +255,15 @@ export function Chat({ embedded = false, onClose, initialConversation = '' }: { 
     const signal = new AbortController()
     controller.current = signal
     const previous = recent
+    const lastAnswer = previous.findLast((message) => message.role === 'assistant')?.outlook
+    const lastResult = previous.findLast((message) => message.outlook?.messages)?.outlook
+    const lastList = previous.findLast((message) => message.outlook?.messages && !message.outlook.detail)?.outlook?.messages
+    const outlookReference = (lastAnswer || lastResult) && {
+      listed: lastList?.slice(0, 20).map(({ id, subject, from, sender_name }) => ({ id, subject, from, sender_name })) ?? [],
+      selected_id: lastResult?.detail ? lastResult.messages?.[0]?.id : undefined,
+      pending: lastAnswer?.pending,
+      draft_id: lastAnswer?.draft?.id,
+    }
     setBusy(true)
     setError(undefined)
     setDraftText('')
@@ -266,8 +276,8 @@ export function Chat({ embedded = false, onClose, initialConversation = '' }: { 
         body: JSON.stringify(temporary ? {
           area, text: value, temporary: true,
           temporary_history: previous.filter((message) => !message.private).slice(-24).map(({ role, text }) => ({ role, text })),
-          outlook,
-        } : { area, text: value, conversation_id: activeConversation, project_id: activeConversation ? undefined : projectId || undefined, outlook, ...approval }),
+          outlook, outlook_reference: outlookReference,
+        } : { area, text: value, conversation_id: activeConversation, project_id: activeConversation ? undefined : projectId || undefined, outlook, outlook_reference: outlookReference, ...approval }),
         signal: signal.signal,
       })
       const result = await readChat(response, (piece) => {
@@ -367,6 +377,7 @@ export function Chat({ embedded = false, onClose, initialConversation = '' }: { 
               <div className="suggestions">{(suggestions[area] ?? defaultSuggestions).map((text) => <button className="button" key={text} onClick={() => void send(text)}>{text}</button>)}</div>
             </div>}
             {messages.map((message, index) => <Message key={message.id ?? index} message={message} execute={execute} track={index === latestGenerated} busy={busy}
+              supersededOutlook={supersededOutlook.has(message.outlook?.draft?.id)}
               askOutlook={(text, outlook) => void send(text, undefined, outlook)}
               action={proposal?.id && proposal.revision != null && index === latestProposal &&
                 !busy && !confirmed && !taskExists && canDevelop(session.role) ? () => void confirm() : undefined} />)}

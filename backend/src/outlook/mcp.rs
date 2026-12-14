@@ -1,4 +1,4 @@
-use super::{ChatAction, DISCONNECTED, Message, linked, messages, prepare, read};
+use super::{ChatAction, DISCONNECTED, Message, linked, messages, prepare, read, revise_preview};
 use crate::{ApiResult, App, auth::Session, bad};
 use axum::{
     Extension, Json,
@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 
 const LIST: &str = "list_outlook_messages";
 const READ: &str = "read_outlook_message";
+const SEARCH: &str = "search_outlook_messages";
 const PREPARE: &str = "prepare_outlook_message";
+const REVISE: &str = "revise_outlook_message";
 const PROTOCOL: &str = "2025-11-25";
 
 #[derive(Deserialize)]
@@ -31,6 +33,27 @@ struct Read {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum SearchField {
+    Subject,
+    From,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Search {
+    pub(super) field: SearchField,
+    pub(super) query: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Revision {
+    pub(super) draft_id: uuid::Uuid,
+    pub(super) text: String,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prepare {
     text: String,
@@ -42,7 +65,9 @@ struct Prepare {
 pub(super) enum Call {
     List(List),
     Read(String),
+    Search(Search),
     Prepare { text: String, action: ChatAction },
+    Revise(Revision),
 }
 
 impl Call {
@@ -50,6 +75,8 @@ impl Call {
         Ok(match name {
             LIST => Self::List(serde_json::from_value(arguments)?),
             READ => Self::Read(serde_json::from_value::<Read>(arguments)?.message_id),
+            SEARCH => Self::Search(serde_json::from_value(arguments)?),
+            REVISE => Self::Revise(serde_json::from_value(arguments)?),
             _ => {
                 let args: Prepare = serde_json::from_value(arguments)?;
                 Self::Prepare {
@@ -69,7 +96,9 @@ impl Call {
         match self {
             Self::List(_) => LIST,
             Self::Read(_) => READ,
+            Self::Search(_) => SEARCH,
             Self::Prepare { .. } => PREPARE,
+            Self::Revise(_) => REVISE,
         }
     }
 }
@@ -92,9 +121,56 @@ pub(super) async fn call(app: &App, session: &Session, operation: Call) -> ApiRe
         Call::Read(id) => read(app, session, &link, &id)
             .await
             .map(|message| ResultData::Messages(vec![message])),
+        Call::Search(search) => {
+            let field = match search.field {
+                SearchField::Subject => "subject",
+                SearchField::From => "from",
+            };
+            let query = search.query.trim();
+            if query.is_empty() || query.chars().count() > 240 {
+                return Err(bad("Informe um assunto ou remetente válido."));
+            }
+            let results = if link.provider == "graph" {
+                let safe_query: String = query
+                    .chars()
+                    .map(|c| {
+                        if c.is_alphanumeric() || " @.-_+".contains(c) {
+                            c
+                        } else {
+                            ' '
+                        }
+                    })
+                    .collect();
+                if safe_query.trim().is_empty() {
+                    return Err(bad("Informe um assunto ou remetente válido."));
+                }
+                super::graph::search(app, &link, field, &safe_query).await
+            } else {
+                Ok(super::mock_inbox(session, &link))
+            };
+            results.map(|found| {
+                ResultData::Messages(
+                    found
+                        .into_iter()
+                        .filter(|message| match search.field {
+                            SearchField::Subject => super::same_phrase(&message.subject, query),
+                            SearchField::From => {
+                                super::same_phrase(&message.from, query)
+                                    || super::same_phrase(&message.sender_name, query)
+                            }
+                        })
+                        .collect(),
+                )
+            })
+        }
         Call::Prepare { text, action } => prepare(app, session, &link, &text, action)
             .await
             .map(ResultData::Draft),
+        Call::Revise(revision) => {
+            revise_preview(app, session, &link, revision.draft_id, &revision.text)
+                .await
+                .map(ResultData::Draft)
+        }
     };
     sqlx::query(
         "INSERT INTO portal_audit(user_id,action,area,detail) VALUES($1,'outlook.mcp',$2,$3)",
@@ -116,6 +192,12 @@ fn catalog() -> Value {
         {"name":READ,"description":"Lê um email da caixa Outlook vinculada à sua sessão.",
          "annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{
             "message_id":{"type":"string"}},"required":["message_id"],"additionalProperties":false}},
+        {"name":SEARCH,"description":"Busca emails do Outlook por assunto ou remetente.",
+         "annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{
+            "field":{"enum":["subject","from"]},"query":{"type":"string"}},"required":["field","query"],"additionalProperties":false}},
+        {"name":REVISE,"description":"Substitui uma prévia que ainda aguarda confirmação.",
+         "annotations":{"destructiveHint":false},"inputSchema":{"type":"object","properties":{
+            "draft_id":{"type":"string"},"text":{"type":"string"}},"required":["draft_id","text"],"additionalProperties":false}},
         {"name":PREPARE,"description":"Prepara uma prévia de envio para confirmação humana no portal.",
          "annotations":{"destructiveHint":false},"inputSchema":{"type":"object","properties":{
             "text":{"type":"string"},"message_id":{"type":"string"},"to":{"type":"string"},"subject":{"type":"string"}},
@@ -149,7 +231,8 @@ pub(super) async fn http(
         "tools/list" => catalog(),
         "tools/call" => {
             let params = &request["params"];
-            let Some(name @ (LIST | READ | PREPARE)) = params["name"].as_str() else {
+            let Some(name @ (LIST | READ | SEARCH | PREPARE | REVISE)) = params["name"].as_str()
+            else {
                 return error(-32602, "Ferramenta Outlook desconhecida.");
             };
             let Ok(operation) = Call::parse(name, params["arguments"].clone()) else {
